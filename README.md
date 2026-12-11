@@ -91,8 +91,6 @@ git clone https://github.com/GM-HaoPeng/win-cdrive-migrator.git
 - **AI 工具配置**：`.codex`、`.gemini`、`.claude`、`.cursor`、`.windsurf`、`ollama` 等；
 - **更新包缓存**：`*-updater`、`SquirrelTemp`（请直接用菜单 **`U`** 清理，无需建联接）。
 
-> 如需迁移 JetBrains 全家桶或原生修改 `npm` / `pnpm` 缓存路径，可同时参考配套手册：[JetBrains 与前端包管理器缓存迁移指南](./docs/jetbrains-and-frontend-cache-guide.md)。
-
 ---
 
 ## 常见问题（FAQ）

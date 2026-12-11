@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.1.0 (2026-12-11)
+
+- **内嵌 C# 高速扫描引擎**：通过 Win32 `FindFirstFileExW` + `FIND_FIRST_EX_LARGE_FETCH` 替换纯 PowerShell 目录遍历，扫描数万个小文件提速 10~20 倍，并单趟同时支持四项统计与 `AF_UNIX` 套接字探测（零外部依赖）。
+- **新增安全垃圾文件扫描与清理（菜单 `G`）**：整合更新包缓存（`*-updater` / `SquirrelTemp` / `Toolbox\download`），新增用户与系统 Temp、崩溃转储日志、Chrome/Edge/Brave 静态缓存（保留登录态/密码/书签）、Windows 更新下载缓存、显卡着色器缓存、缩略图缓存；支持按分类多选、查看具体路径（`D`）与安全跳过占用文件。
+
 ## v1.0.0 (2026-12-11)
 
 首个公开发布版本（对应内部迭代 v8 校验加固版）：

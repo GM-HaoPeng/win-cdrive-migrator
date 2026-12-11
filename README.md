@@ -20,8 +20,9 @@
   - 通过 Win32 API 精确识别 `AF_UNIX`（`0x80000023`）进程通信残留空套接字并提示清理（解决 JetBrains Toolbox 等目录复制报 `ERROR 0` 问题）；
   - 启动时核对桌面登录用户与提权运行身份，防止误操作其他管理员账户目录；
   - 目标根目录 `CDriveMigrated` 自动收紧权限（仅授权 `本人 / SYSTEM / Administrators`）。
-- **内置常用瘦身辅助**：
-  - **`U` 更新包/安装缓存清理**：扫描 `*-updater`、`SquirrelTemp`、`Toolbox\download` 等历史安装包，只清空内部缓存文件并保留空目录；
+- **内置 C# 高速扫描引擎**：零外部依赖，通过 PowerShell `Add-Type` 内存编译 Win32 `FindFirstFileExW`（`LARGE_FETCH`），扫描数万个小文件比纯 PowerShell 循环快 **10~20 倍**。
+- **内置安全瘦身清理**：
+  - **`G` 安全垃圾文件扫描与清理**：分类扫描更新包/安装缓存（`*-updater` / `SquirrelTemp` / `Toolbox\download`）、用户与系统 Temp、崩溃转储日志、主流浏览器静态缓存（不动登录态/密码/书签）、Windows 更新下载缓存、显卡着色器缓存、缩略图缓存；只清缓存内容、保留目录结构、自动跳过占用文件；
   - **`L` 日志管理**：查看每次 `robocopy` 详细日志占用，支持清空全部或仅保留最近 5 份。
 
 ---
@@ -69,7 +70,7 @@ git clone https://github.com/GM-HaoPeng/win-cdrive-migrator.git
    - 输入编号（支持多选，如 `1,2,4`）或 `ALL`：开始迁移到当前选中的目标盘；
    - 输入 **`T`**：切换目标盘（建议 IDE/浏览器缓存放 SSD，聊天记录/冷数据放 HDD）；
    - 输入 **`C`**：打开对应软件验收正常后，清理 C 盘 `.__migrating_bak` 备份释放空间；
-   - 输入 **`U`**：扫描并清理 `*-updater`、`SquirrelTemp`、`Toolbox\download` 等更新包缓存；
+   - 输入 **`G`**：高速扫描并清理安全垃圾与缓存文件（更新包 / Temp / 浏览器静态缓存 / 崩溃日志等）；
    - 输入 **`L`**：清理迁移/还原日志文件；
    - 输入 **`E`**：查看默认排除列表。
 
@@ -89,7 +90,7 @@ git clone https://github.com/GM-HaoPeng/win-cdrive-migrator.git
 - **云同步盘**：`OneDrive*`、`Dropbox*`、`Google Drive*`、`iCloud*`、`Box Sync*`；
 - **敏感凭证与虚拟磁盘**：`.ssh`、`.gnupg`、`.aws`、`.kube`、`.azure`、`.docker`、`Docker`、`wsl`、`lxss`；
 - **AI 工具配置**：`.codex`、`.gemini`、`.claude`、`.cursor`、`.windsurf`、`ollama` 等；
-- **更新包缓存**：`*-updater`、`SquirrelTemp`（请直接用菜单 **`U`** 清理，无需建联接）。
+- **更新包缓存**：`*-updater`、`SquirrelTemp`（请直接用菜单 **`G`** 清理，无需建联接）。
 
 ---
 

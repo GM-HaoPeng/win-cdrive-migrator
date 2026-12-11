@@ -1,0 +1,12 @@
+# 个人运行时产生的账本与日志
+.cdrive_migration_manifest.json
+.cdrive_migration_manifest.json.*
+.cdrive_migration_logs/
+*.log
+
+# 系统与编辑器文件
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

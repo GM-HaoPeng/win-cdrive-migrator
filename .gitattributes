@@ -1,0 +1,10 @@
+# 强制 .bat 使用 CRLF，避免 Windows cmd.exe 解析 UTF-8 批处理异常
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 文档与配置统一 LF
+*.md text eol=lf
+*.json text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+LICENSE text eol=lf

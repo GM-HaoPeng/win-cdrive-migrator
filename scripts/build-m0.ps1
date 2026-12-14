@@ -89,6 +89,7 @@ try {
                 if (-not $version -or $version -notmatch '^[0-9A-Za-z.+-]+$') { throw 'Invalid package version.' }
                 $package = Join-Path $projectRoot ("artifacts\win-cdrive-migrator-$version-windows-x64")
             }
+            if (Test-Path -LiteralPath $package) { Remove-Item -LiteralPath $package -Recurse -Force }
             New-Item -ItemType Directory -Path $package -Force | Out-Null
             Copy-Item -LiteralPath $exe -Destination $package
             if ($Stage -eq 'M1') { Copy-Item -LiteralPath (Join-Path $projectRoot 'target\release\cdrive-cli.exe') -Destination $package }
@@ -98,8 +99,10 @@ try {
             Copy-Item -LiteralPath (Join-Path $fonts 'OFL.txt') -Destination (Join-Path $package 'licenses\NotoSansSC-OFL.txt')
             Copy-Item -LiteralPath (Join-Path $projectRoot 'LICENSE') -Destination (Join-Path $package 'LICENSE.txt')
             if ($Stage -eq 'M1') {
-                Compress-Archive -LiteralPath $package -DestinationPath ($package + '.zip') -Force
-                Write-Output "Portable archive: $package.zip"
+                $archive = $package + '.zip'
+                if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
+                Compress-Archive -LiteralPath $package -DestinationPath $archive -Force
+                Write-Output "Portable archive: $archive"
             }
             Write-Output "$Stage package: $package"
         }

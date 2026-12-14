@@ -1,0 +1,2369 @@
+use crate::page::{self, DeskCommand, DeskRowCommand, DeskRowVm, DeskVm};
+use cdrive_core::{
+    cleanup::{self, Kind as CleanupKind},
+    junk,
+    lab::{self, Lab, Phase, RunOptions},
+    legacy, manifest,
+    native::{self, UserContext, Volume},
+    path, preflight,
+    scanner::{self, Progress, Report, ScanRoot},
+    settings::{self, Policy, Settings},
+    transaction::{self, Operation},
+};
+use oneui::{
+    view::{StableList, VmContext, VmResult},
+    UiDispatcher,
+};
+use std::{
+    cell::RefCell,
+    collections::HashSet,
+    path::Path,
+    rc::Rc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread::JoinHandle,
+};
+
+#[derive(Clone)]
+pub struct Message {
+    generation: u64,
+    payload: Payload,
+}
+#[derive(Clone)]
+struct RecordListing {
+    snapshot: manifest::Snapshot,
+    retained: Vec<manifest::MigrationRecord>,
+    issues: Vec<String>,
+}
+fn load_records(file: &Path, user: Option<UserContext>) -> cdrive_core::Result<RecordListing> {
+    let snapshot = manifest::load(file)?;
+    let mut retained = vec![];
+    let mut issues = vec![];
+    if let Some(user) = user {
+        match transaction::discover(&user) {
+            Ok(entries) => {
+                for entry in entries {
+                    match entry.summary {
+                        Ok(summary) if summary.phase == Some(Phase::Restored) => {
+                            let found = Operation::open(Path::new(&entry.root))
+                                .and_then(|op| op.retained_backup_record())
+                                .and_then(|r| {
+                                    cleanup::backup_pending(&r).map(|pending| pending.then_some(r))
+                                });
+                            match found {
+                                Ok(Some(record)) => retained.push(record),
+                                Ok(None) => (),
+                                Err(e) => issues.push(e),
+                            }
+                        }
+                        Err(e) => issues.push(e),
+                        _ => (),
+                    }
+                }
+            }
+            Err(e) => issues.push(e),
+        }
+    }
+    Ok(RecordListing {
+        snapshot,
+        retained,
+        issues,
+    })
+}
+#[derive(Clone)]
+enum Payload {
+    Scan(Progress, bool),
+    Records(cdrive_core::Result<RecordListing>),
+    Volumes(Vec<cdrive_core::Result<Volume>>),
+    SettingsSaved(cdrive_core::Result<(Settings, Option<[u8; 32]>)>),
+    Preview(Vec<(String, cdrive_core::Result<preflight::Preview>)>),
+    PreviewProgress(String),
+    Error(String),
+    Lab(cdrive_core::Result<lab::Summary>),
+    LabProgress(String),
+    RestoreReady(cdrive_core::Result<(String, lab::Summary)>),
+    Recovery(cdrive_core::Result<Vec<transaction::Pending>>),
+    RealProgress(String),
+    RealDone(String, bool, usize),
+    CleanupReady(cdrive_core::Result<cleanup::Plan>),
+    CleanupDone(cdrive_core::Result<String>),
+    JunkScanned(cdrive_core::Result<junk::Snapshot>),
+    JunkDone(cdrive_core::Result<String>),
+    LegacyRestoreReady(
+        cdrive_core::Result<(manifest::MigrationRecord, settings::Capacity, lab::Summary)>,
+    ),
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Scan,
+    Settings,
+    Records,
+    Details,
+    Lab,
+    LabReview,
+    RealReview,
+    Recovery,
+    CleanupReview,
+    Junk,
+    JunkReview,
+}
+#[derive(Clone, Copy)]
+enum LabAction {
+    Create,
+    Inspect,
+    Migrate,
+    Restore,
+    Recover,
+}
+enum RealAction {
+    Migrate(Vec<scanner::Candidate>, Volume, Policy),
+    Restore(String),
+    LegacyRestore(manifest::MigrationRecord, settings::Capacity),
+    Recover(String),
+}
+pub struct Row {
+    id: String,
+    title: String,
+    subtitle: String,
+    footnote: String,
+    selected: bool,
+    checkable: bool,
+    badge: String,
+    action_label: String,
+    action: Option<Rc<dyn Fn(String)>>,
+}
+impl DeskRowVm for Row {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn title(&self) -> &str {
+        &self.title
+    }
+    fn subtitle(&self) -> &str {
+        &self.subtitle
+    }
+    fn footnote(&self) -> &str {
+        &self.footnote
+    }
+    fn selected(&self) -> bool {
+        self.selected
+    }
+    fn set_selected(&mut self, value: bool, _: &VmContext) -> VmResult {
+        if self.checkable && value != self.selected {
+            if let Some(action) = &self.action {
+                action(self.id.clone());
+            }
+        }
+        Ok(())
+    }
+    fn checkable(&self) -> bool {
+        self.checkable
+    }
+    fn actionable(&self) -> bool {
+        !self.checkable
+    }
+    fn badge(&self) -> &str {
+        &self.badge
+    }
+    fn has_badge(&self) -> bool {
+        !self.badge.is_empty()
+    }
+    fn choice_class(&self) -> &str {
+        if self.selected {
+            "target-choice target-selected"
+        } else {
+            "target-choice"
+        }
+    }
+    fn action_label(&self) -> &str {
+        &self.action_label
+    }
+    fn invoke(&mut self, _: DeskRowCommand, _: &VmContext) -> VmResult {
+        if let Some(action) = &self.action {
+            action(self.id.clone());
+        }
+        Ok(())
+    }
+}
+pub struct Desk {
+    dispatcher: UiDispatcher,
+    user: cdrive_core::Result<UserContext>,
+    sandbox: Option<String>,
+    focus_source: Option<String>,
+    account: String,
+    heading: String,
+    summary: String,
+    detail: String,
+    status: String,
+    target: String,
+    target_volume: Option<Volume>,
+    page: Page,
+    nav_context: Page,
+    rows: StableList<Row>,
+    report: Report,
+    records: Vec<manifest::MigrationRecord>,
+    retained_only: HashSet<String>,
+    volumes: Vec<Volume>,
+    target_rows: StableList<Row>,
+    target_base: Option<String>,
+    preferences: Settings,
+    settings_fp: Option<[u8; 32]>,
+    settings_issue: String,
+    settings_baseline: String,
+    settings_entries: String,
+    settings_directory: String,
+    preview_policy: Policy,
+    selected: HashSet<String>,
+    selection_summary: String,
+    contexts: Vec<VmContext>,
+    generation: u64,
+    busy: bool,
+    cancelling: bool,
+    cancel_flag: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+    pub selection: Option<Rc<dyn Fn(String)>>,
+    sender: Option<Arc<dyn Fn(Message) + Send + Sync>>,
+    lab_path: String,
+    lab_valid: bool,
+    lab_phase: Option<Phase>,
+    pending_lab: Option<(LabAction, String)>,
+    confirm_label: String,
+    lab_work: bool,
+    close_prompt: bool,
+    real_work: bool,
+    pending_real: Option<RealAction>,
+    preview_candidates: Vec<scanner::Candidate>,
+    preview_target: Option<Volume>,
+    restore_record: Option<manifest::MigrationRecord>,
+    recovery: Vec<transaction::Pending>,
+    real_confirm_label: String,
+    pending_cleanup: Option<cleanup::Plan>,
+    cleanup_ack: bool,
+    junk_snapshot: Option<junk::Snapshot>,
+    junk_selected: HashSet<usize>,
+    junk_plan: Option<junk::Plan>,
+    junk_ack: bool,
+    keep_logs: bool,
+}
+impl Desk {
+    pub fn new(dispatcher: UiDispatcher, sandbox: Option<String>) -> Self {
+        let user = native::user_context();
+        let mut account = match &user {
+            Ok(u) => format!(
+                "{} · {}{}",
+                u.account,
+                u.profile,
+                if u.session_matches {
+                    ""
+                } else {
+                    " · 会话身份待核对"
+                }
+            ),
+            Err(e) => format!("无法确认用户：{e}"),
+        };
+        if sandbox.is_some() {
+            account.push_str(" · 测试目录模式");
+        }
+        let summary = if sandbox.is_some() {
+            "测试目录模式 · 仅扫描指定夹具，不执行迁移"
+        } else {
+            "扫描用户目录、Local 和 Roaming，默认显示 500 MiB 以上目录"
+        };
+        let settings_file = user.as_ref().ok().map(settings::file);
+        let loaded = settings_file
+            .as_ref()
+            .ok_or_else(|| "账户不可用".to_owned())
+            .and_then(|p| settings::load_snapshot(p));
+        let (preferences, settings_fp, settings_issue) = match loaded {
+            Ok((settings, fingerprint)) => (settings, fingerprint, String::new()),
+            Err(error) => (
+                Settings::default(),
+                settings_file
+                    .as_ref()
+                    .and_then(|p| settings::fingerprint(p).ok())
+                    .flatten(),
+                error,
+            ),
+        };
+        Self {
+            settings_baseline: preferences.capacity.baseline_mib.to_string(),
+            settings_entries: preferences.capacity.max_entries.to_string(),
+            settings_directory: preferences
+                .destination
+                .as_ref()
+                .map_or_else(String::new, |d| d.base.clone()),
+            preferences,
+            settings_fp,
+            settings_issue,
+            target_rows: StableList::new(),
+            target_base: None,
+            preview_policy: Policy::default(),
+            dispatcher,
+            user,
+            sandbox,
+            focus_source: None,
+            account,
+            heading: "找出占用空间的大目录".into(),
+            summary: summary.into(),
+            detail: String::new(),
+            status: "先勾选目录并预检；核对方案并确认后才执行迁移。原始备份默认保留。".into(),
+            target: "尚未选择".into(),
+            target_volume: None,
+            page: Page::Scan,
+            nav_context: Page::Scan,
+            rows: StableList::new(),
+            report: Report::default(),
+            records: Vec::new(),
+            retained_only: HashSet::new(),
+            volumes: Vec::new(),
+            selected: HashSet::new(),
+            selection_summary: "已勾选 0 项 · 0.00 GiB".into(),
+            contexts: Vec::new(),
+            generation: 0,
+            busy: false,
+            cancelling: false,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            worker: None,
+            selection: None,
+            sender: None,
+            lab_path: String::new(),
+            lab_valid: false,
+            lab_phase: None,
+            pending_lab: None,
+            confirm_label: String::new(),
+            lab_work: false,
+            close_prompt: false,
+            real_work: false,
+            pending_real: None,
+            preview_candidates: vec![],
+            preview_target: None,
+            restore_record: None,
+            recovery: vec![],
+            real_confirm_label: String::new(),
+            pending_cleanup: None,
+            cleanup_ack: false,
+            junk_snapshot: None,
+            junk_selected: HashSet::new(),
+            junk_plan: None,
+            junk_ack: false,
+            keep_logs: true,
+        }
+    }
+    pub fn set_sender(&mut self, sender: Arc<dyn Fn(Message) + Send + Sync>) {
+        self.sender = Some(sender);
+    }
+    fn notify(&self) -> VmResult {
+        for cx in &self.contexts {
+            for id in [
+                page::JUNK_NAV_CLASS,
+                page::CAN_SHOW_JUNK_ISSUES,
+                page::JUNK_DIAGNOSTICS,
+                page::JUNK_PAGE,
+                page::JUNK_REVIEW,
+                page::CAN_REVIEW_JUNK,
+                page::CAN_CONFIRM_JUNK,
+                page::JUNK_ACK,
+                page::KEEP_LOGS,
+                page::ACCOUNT,
+                page::SCAN_NAV_CLASS,
+                page::SETTINGS_NAV_CLASS,
+                page::SETTINGS_PAGE,
+                page::SETTINGS_BASELINE,
+                page::SETTINGS_ENTRIES,
+                page::SETTINGS_DIRECTORY,
+                page::RECORDS_NAV_CLASS,
+                page::RECOVERY_NAV_CLASS,
+                page::LAB_NAV_CLASS,
+                page::SHOW_EMPTY,
+                page::EMPTY_TITLE,
+                page::EMPTY_MESSAGE,
+                page::SHOW_LOADING,
+                page::HEADING,
+                page::SUMMARY,
+                page::DETAIL,
+                page::STATUS,
+                page::BUSY,
+                page::IDLE,
+                page::CAN_PREVIEW,
+                page::REAL_REVIEW,
+                page::CAN_CONFIRM_REAL,
+                page::CAN_RESTORE_REAL,
+                page::RECORD_ACTIONS,
+                page::CAN_REMOVE_RECORD,
+                page::RECORDS_CONTEXT,
+                page::CLEANUP_REVIEW,
+                page::CAN_CONFIRM_CLEANUP,
+                page::CLEANUP_ACK,
+                page::CLEANUP_ACK_LABEL,
+                page::CLEANUP_CONFIRM_LABEL,
+                page::REAL_CONFIRM_LABEL,
+                page::SELECTION_SUMMARY,
+                page::TARGET,
+                page::SHOW_LIST,
+                page::SHOW_DETAILS,
+                page::SCAN_PAGE,
+                page::LAB_PAGE,
+                page::LAB_REVIEW,
+                page::CLOSE_PROMPT,
+                page::CAN_LAB_MIGRATE,
+                page::CAN_LAB_RESTORE,
+                page::CAN_LAB_RECOVER,
+                page::CONFIRM_LABEL,
+                page::LAB_PATH,
+            ] {
+                cx.notify(id)?;
+            }
+        }
+        Ok(())
+    }
+    pub fn refresh_targets(&mut self) -> VmResult {
+        if self.busy {
+            return Ok(());
+        }
+        self.start(|_, _, _| Payload::Volumes(native::volumes()))
+    }
+    fn update_targets(&mut self) -> VmResult {
+        if let Some(volume) = &self.target_volume {
+            if self.target_base.is_none() {
+                self.target_base = Some(format!("{}CDriveMigrated", volume.root));
+            }
+            self.target = format!("迁移位置：{}", self.target_base.as_deref().unwrap_or(""));
+        } else {
+            self.target_base = None;
+            self.target = if self.preferences.destination.is_some() {
+                "默认目标不可用或卷身份不同，请手动选择磁盘。".into()
+            } else {
+                "尚未选择迁移位置，可在设置中保存默认目录。".into()
+            };
+        }
+        let rows = self
+            .volumes
+            .iter()
+            .map(|volume| {
+                let selected = self
+                    .target_volume
+                    .as_ref()
+                    .is_some_and(|v| v.guid == volume.guid && v.serial == volume.serial);
+                let row = Row {
+                    id: format!("target/{}", volume.root),
+                    title: format!(
+                        "{}{} · {} 可用",
+                        if selected { "已选 " } else { "" },
+                        volume.root.trim_end_matches('\\'),
+                        format_size(volume.available)
+                    ),
+                    subtitle: String::new(),
+                    footnote: String::new(),
+                    selected,
+                    checkable: false,
+                    badge: String::new(),
+                    action_label: "选择磁盘".into(),
+                    action: self.selection.clone(),
+                };
+                (row.id.clone(), Rc::new(RefCell::new(row)))
+            })
+            .collect();
+        let change = self.target_rows.reset(rows)?;
+        for cx in &self.contexts {
+            cx.notify_list(page::TARGET_ROWS, &change)?;
+        }
+        Ok(())
+    }
+    fn reset_rows(&mut self) -> VmResult {
+        let change = self.rows.reset(Vec::new())?;
+        for cx in &self.contexts {
+            cx.notify_list(page::ROWS, &change)?;
+        }
+        Ok(())
+    }
+    fn row(
+        &mut self,
+        id: String,
+        title: String,
+        subtitle: String,
+        footnote: String,
+        badge: String,
+    ) -> VmResult {
+        let row = Rc::new(RefCell::new(Row {
+            selected: self.page == Page::Scan && self.selected.contains(&id),
+            checkable: matches!(self.page, Page::Scan | Page::Junk),
+            badge,
+            action_label: match self.page {
+                Page::Records => "查看记录",
+                Page::Recovery => "核对事务",
+                _ => "查看",
+            }
+            .into(),
+            id: id.clone(),
+            title,
+            subtitle,
+            footnote,
+            action: self.selection.clone(),
+        }));
+        let change = self.rows.insert(self.rows.len(), id, row)?;
+        for cx in &self.contexts {
+            cx.notify_list(page::ROWS, &change)?;
+        }
+        Ok(())
+    }
+    fn sync_scan(&mut self) -> VmResult {
+        self.update_selection_summary();
+        let candidates = self.report.candidates.clone();
+        for c in &candidates {
+            let id = path::key(&c.source).unwrap_or_else(|_| c.source.clone());
+            if self.rows.iter().any(|(k, _)| k == id) {
+                continue;
+            }
+            self.row(
+                id,
+                c.name.clone(),
+                c.source.clone(),
+                format!(
+                    "{} · {} 个文件 · {} 个目录{}{}",
+                    c.kind.label(),
+                    c.stats.files,
+                    c.stats.directories,
+                    if c.stats.links > 0 {
+                        format!(" · {} 个链接", c.stats.links)
+                    } else {
+                        String::new()
+                    },
+                    if c.stats.errors > 0 {
+                        format!(" · {} 个读取错误", c.stats.errors)
+                    } else {
+                        String::new()
+                    }
+                ),
+                format_size(c.stats.bytes),
+            )?;
+        }
+        let keys = candidates
+            .iter()
+            .map(|c| path::key(&c.source).unwrap_or_else(|_| c.source.clone()))
+            .collect();
+        if !self.rows.is_empty() {
+            let change = self.rows.reorder(keys)?;
+            for cx in &self.contexts {
+                cx.notify_list(page::ROWS, &change)?;
+            }
+        }
+        Ok(())
+    }
+    fn start(
+        &mut self,
+        work: impl FnOnce(u64, Arc<AtomicBool>, Arc<dyn Fn(Message) + Send + Sync>) -> Payload
+            + Send
+            + 'static,
+    ) -> VmResult {
+        if self.busy || self.worker.as_ref().is_some_and(|w| !w.is_finished()) {
+            return Ok(());
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        let Some(sender) = self.sender.clone() else {
+            self.status = "后台调度尚未就绪".into();
+            return self.notify();
+        };
+        self.generation += 1;
+        self.cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel = self.cancel_flag.clone();
+        let generation = self.generation;
+        let result = std::thread::Builder::new()
+            .name("cdrive-worker".into())
+            .spawn(move || {
+                let terminal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    work(generation, cancel, sender.clone())
+                }))
+                .unwrap_or_else(|_| Payload::Error("后台任务异常退出，请重新操作".into()));
+                sender(Message {
+                    generation,
+                    payload: terminal,
+                });
+            });
+        match result {
+            Ok(worker) => {
+                self.worker = Some(worker);
+                self.busy = true;
+                self.cancelling = false;
+            }
+            Err(e) => self.status = format!("无法启动后台任务：{e}"),
+        }
+        self.notify()
+    }
+    fn scan(&mut self) -> VmResult {
+        if self.busy {
+            return Ok(());
+        }
+        let roots = if let Some(root) = &self.sandbox {
+            vec![ScanRoot {
+                path: root.clone(),
+                kind: scanner::RootKind::UserRoot,
+            }]
+        } else {
+            match &self.user {
+                Ok(u) => scanner::roots(u),
+                Err(e) => {
+                    self.status = e.clone();
+                    return self.notify();
+                }
+            }
+        };
+        self.page = Page::Scan;
+        self.pending_real = None;
+        self.restore_record = None;
+        self.selected.clear();
+        self.report = Report::default();
+        self.reset_rows()?;
+        self.heading = "正在扫描用户目录".into();
+        self.status = "正在读取目录，可随时停止；读取失败会明确列出".into();
+        let threshold = if self.sandbox.is_some() {
+            0
+        } else {
+            scanner::DEFAULT_THRESHOLD
+        };
+        let focus = self.focus_source.clone();
+        let user = self.user.clone();
+        self.start(move |generation, cancel, sender| {
+            if let Some(source) = focus {
+                let started = std::time::Instant::now();
+                return match user.and_then(|u| transaction::inspect_candidate(&u, &source, &cancel))
+                {
+                    Ok(candidate) => Payload::Scan(
+                        Progress {
+                            current: String::new(),
+                            report: Report {
+                                visited: candidate.stats.files + candidate.stats.directories,
+                                errors: candidate.stats.errors,
+                                issues: candidate.issues.clone(),
+                                candidates: vec![candidate],
+                                cancelled: cancel.load(Ordering::Acquire),
+                                directories_total: 1,
+                                directories_done: 1,
+                                workers: 1,
+                                elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128)
+                                    as u64,
+                                ..Report::default()
+                            },
+                        },
+                        true,
+                    ),
+                    Err(e) => Payload::Error(e),
+                };
+            }
+            let report = scanner::scan(&roots, threshold, &[], &cancel, |progress| {
+                sender(Message {
+                    generation,
+                    payload: Payload::Scan(progress, false),
+                })
+            });
+            Payload::Scan(
+                Progress {
+                    report,
+                    current: String::new(),
+                },
+                true,
+            )
+        })
+    }
+    pub fn apply(&mut self, message: Message) -> VmResult {
+        if message.generation != self.generation {
+            return Ok(());
+        }
+        let terminal = !matches!(
+            &message.payload,
+            Payload::Scan(_, false)
+                | Payload::LabProgress(_)
+                | Payload::RealProgress(_)
+                | Payload::PreviewProgress(_)
+        );
+        match message.payload {
+            Payload::JunkScanned(result) => {
+                self.page = Page::Junk;
+                self.reset_rows()?;
+                self.junk_snapshot = None;
+                self.junk_selected.clear();
+                match result {
+                    Ok(snapshot) => {
+                        self.summary = format!(
+                            "{} 类可清理文件 · 默认不勾选 · {} 条扫描提示",
+                            snapshot.categories.len(),
+                            snapshot.issues.len()
+                        );
+                        for (i, c) in snapshot.categories.iter().enumerate() {
+                            self.row(
+                                format!("junk/{i}"),
+                                c.name.clone(),
+                                c.note.clone(),
+                                format!("{} 个文件；只删除本次扫描列出的普通文件", c.count),
+                                format_size(c.bytes),
+                            )?;
+                        }
+                        self.detail = snapshot.issues.join("\n");
+                        self.status = if snapshot.issues.is_empty() {
+                            "扫描完成，勾选后检查范围；尚未删除任何文件。".into()
+                        } else {
+                            "扫描完成，部分项目未列入；已列出的文件可正常检查清理。原因见“查看扫描详情”。".into()
+                        };
+                        self.junk_snapshot = Some(snapshot);
+                    }
+                    Err(e) => {
+                        self.status = e;
+                        self.summary = "扫描未完成，未生成清理方案。".into();
+                    }
+                }
+                self.heading = "垃圾与日志清理".into();
+            }
+            Payload::JunkDone(result) => {
+                self.page = Page::Details;
+                self.real_work = false;
+                self.junk_snapshot = None;
+                self.junk_selected.clear();
+                self.junk_plan = None;
+                self.heading = "垃圾清理结果".into();
+                self.detail = result.unwrap_or_else(|e| format!("清理未完成：{e}"));
+                self.summary = "删除不可撤销；停止后未删除部分保留。".into();
+                self.status = "重新扫描可查看剩余内容；可从侧栏返回垃圾清理。".into();
+            }
+            Payload::LegacyRestoreReady(result) => match result {
+                Ok((record, capacity, snapshot)) => {
+                    self.pending_real = Some(RealAction::LegacyRestore(record, capacity));
+                    self.page = Page::RealReview;
+                    self.heading = "确认还原历史迁移数据".into();
+                    self.summary = "从当前目标还原最新数据，无需旧备份或文本日志。".into();
+                    self.detail = snapshot.details;
+                    self.real_confirm_label = "确认核验并还原历史目录".into();
+                    self.status =
+                        "请退出相关软件。确认后重新核验并建立恢复事务，保留所有旧副本。".into();
+                }
+                Err(e) => {
+                    self.page = Page::Details;
+                    self.heading = "历史还原预检未通过".into();
+                    self.detail = e;
+                    self.status = "未切换路径或修改历史账本。".into();
+                }
+            },
+            Payload::Scan(progress, done) => {
+                self.report = progress.report;
+                self.summary = format!(
+                    "{} 个候选目录 · 已扫描顶层目录 {}/{} · 已检查 {} 个条目\n耗时 {:.2} 秒 · {} 路扫描 · {} 个读取错误 · 已保护 {} 项",
+                    self.report.candidates.len(),
+                    self.report.directories_done, self.report.directories_total,
+                    self.report.visited,
+                    self.report.elapsed_ms as f64 / 1000.0, self.report.workers,
+                    self.report.errors,
+                    self.report.excluded
+                );
+                self.status = if done {
+                    if self.report.cancelled {
+                        "扫描已停止，保留完整扫描过的目录；请重新扫描后做迁移预检".into()
+                    } else if self.report.errors != 0 {
+                        format!(
+                            "扫描不完整：{}",
+                            self.report
+                                .issues
+                                .first()
+                                .cloned()
+                                .unwrap_or_else(|| "部分目录读取失败".into())
+                        )
+                    } else {
+                        "扫描完成。勾选需要检查的目录，并选择目标盘。".into()
+                    }
+                } else {
+                    format!("正在扫描：{}", progress.current)
+                };
+                self.heading = if done {
+                    "大目录 · 按占用空间排序".into()
+                } else {
+                    "正在扫描用户目录".into()
+                };
+                self.sync_scan()?;
+            }
+            Payload::Volumes(values) => {
+                let previous = self.target_volume.clone();
+                self.volumes = values
+                    .into_iter()
+                    .filter_map(Result::ok)
+                    .filter(|v| {
+                        v.fixed && v.filesystem == "NTFS" && !v.root.eq_ignore_ascii_case("C:\\")
+                    })
+                    .collect();
+                self.target_volume = None;
+                if let Some(previous) = previous {
+                    self.target_volume = self
+                        .volumes
+                        .iter()
+                        .find(|v| v.guid == previous.guid && v.serial == previous.serial)
+                        .cloned();
+                } else if let Some(saved) = &self.preferences.destination {
+                    if let Some(volume) = self
+                        .volumes
+                        .iter()
+                        .find(|v| v.guid == saved.volume_guid && v.serial == saved.volume_serial)
+                    {
+                        self.target_volume = Some(volume.clone());
+                        self.target_base = Some(saved.base.clone());
+                    }
+                }
+                self.update_targets()?;
+                if !self.settings_issue.is_empty() {
+                    self.status = format!(
+                        "设置需要处理：{}。请打开设置检查并保存。",
+                        self.settings_issue
+                    );
+                } else if self.target_volume.is_none() {
+                    self.status = "请在扫描页顶部选择目标磁盘；可在设置中保存默认目录。".into();
+                }
+            }
+            Payload::SettingsSaved(result) => match result {
+                Ok((settings, fingerprint)) => {
+                    self.preferences = settings;
+                    self.settings_fp = fingerprint;
+                    self.settings_issue.clear();
+                    self.target_volume = None;
+                    self.target_base = None;
+                    if let Some(saved) = &self.preferences.destination {
+                        self.target_volume = self
+                            .volumes
+                            .iter()
+                            .find(|v| {
+                                v.guid == saved.volume_guid && v.serial == saved.volume_serial
+                            })
+                            .cloned();
+                        if self.target_volume.is_some() {
+                            self.target_base = Some(saved.base.clone());
+                        }
+                    }
+                    self.settings_directory = self
+                        .preferences
+                        .destination
+                        .as_ref()
+                        .map_or_else(String::new, |d| d.base.clone());
+                    self.update_targets()?;
+                    self.status = format!("已保存：单份基线 {} MiB，事务状态 {} MiB，最多 {} 条目。旧事务继续使用其原有容量。", self.preferences.capacity.baseline_mib, self.preferences.capacity.state_bytes()/settings::MIB, self.preferences.capacity.max_entries);
+                }
+                Err(error) => self.status = format!("设置未保存：{error}"),
+            },
+            Payload::Records(result) => {
+                self.reset_rows()?;
+                match result {
+                    Ok(listing) => {
+                        self.records = listing.snapshot.records;
+                        self.retained_only.clear();
+                        for record in listing.retained {
+                            if !self.records.iter().any(|r| {
+                                path::key(r.text("SrcPath")).ok()
+                                    == path::key(record.text("SrcPath")).ok()
+                            }) {
+                                self.retained_only
+                                    .insert(record.text("RustOperationId").to_owned());
+                                self.records.push(record);
+                            }
+                        }
+                        let records = self.records.clone();
+                        for (i, r) in records.iter().enumerate() {
+                            self.row(
+                                format!("record/{i}"),
+                                r.text("Name").into(),
+                                format!("{} → {}", r.text("SrcPath"), r.text("DstPath")),
+                                format!(
+                                    "迁移时间：{} · 备份状态：{}{}",
+                                    r.text("MigratedAt"),
+                                    backup_label(r.text("BackupState")),
+                                    if r.known_states() {
+                                        ""
+                                    } else {
+                                        " · 未知状态，仅供核对"
+                                    }
+                                ),
+                                if self.retained_only.contains(r.text("RustOperationId")) {
+                                    "已还原 · 旧备份".into()
+                                } else {
+                                    String::new()
+                                },
+                            )?;
+                        }
+                        self.summary = if records.is_empty() {
+                            "暂无迁移记录".into()
+                        } else {
+                            format!(
+                                "{} 条迁移记录 · {} 份已还原备份",
+                                records.len() - self.retained_only.len(),
+                                self.retained_only.len()
+                            )
+                        };
+                        self.status = "打开记录后可预检还原、验收后清理备份，或移除过时记录；每次操作均须重新核对并确认。".into();
+                        if let Some(error) = listing.issues.first() {
+                            self.status = format!(
+                                "有 {} 项历史事务无法核对，未开放对应清理：{error}",
+                                listing.issues.len()
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        self.records.clear();
+                        self.summary = "账本无法读取，已保留原件".into();
+                        self.status = e;
+                    }
+                }
+            }
+            Payload::PreviewProgress(message) => {
+                self.summary = message.clone();
+                self.status = message;
+            }
+            Payload::Preview(results) => {
+                let total = results.len();
+                let passed = results.iter().filter(|(_, r)| r.is_ok()).count();
+                let plans: Vec<_> = results
+                    .iter()
+                    .filter_map(|(_, r)| r.as_ref().ok().cloned())
+                    .collect();
+                let batch_error = transaction::check_batch(&plans).err();
+                self.heading = "已选目录的迁移方案 · 只读预览".into();
+                self.summary = format!(
+                    "已检查 {total} 项 · {passed} 项基础预检通过 · {} 项未通过",
+                    total - passed
+                );
+                self.detail = results
+                    .into_iter()
+                    .map(|(source, result)| match result {
+                        Ok(p) => format!(
+                            "基础预检通过 · {}\n目标：{}\n保留备份：{}\n卷 ID：{}\n{:.2} GiB\n{}",
+                            p.source,
+                            p.destination,
+                            p.backup,
+                            p.target.guid,
+                            p.bytes as f64 / 1073741824.0,
+                            p.notes.join("\n")
+                        ),
+                        Err(e) => format!("未通过 · {source}\n{e}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n────────\n\n");
+                self.pending_real = None;
+                if let Some(error) = &batch_error {
+                    self.detail = format!("批次不能执行：{error}\n\n{}", self.detail);
+                }
+                if total > 0 && total == passed && batch_error.is_none() && self.sandbox.is_none() {
+                    if let Some(volume) = self.preview_target.take() {
+                        self.pending_real = Some(RealAction::Migrate(
+                            self.preview_candidates.clone(),
+                            volume,
+                            self.preview_policy.clone(),
+                        ));
+                        self.page = Page::RealReview;
+                        self.heading = "确认核验并迁移已选目录".into();
+                        self.real_confirm_label = format!("确认核验并迁移 {total} 个目录");
+                    }
+                }
+                self.status = "请先退出相关软件。确认后先完整核验，未通过不会改名或复制；逐项执行，原始备份默认保留。".into();
+            }
+            Payload::RestoreReady(result) => match result {
+                Ok((root, snapshot)) => {
+                    self.pending_real = Some(RealAction::Restore(root));
+                    self.page = Page::RealReview;
+                    self.heading = "确认还原当前目录数据".into();
+                    self.summary = "还原使用目标的当前内容，原始备份与还原隔离副本均保留。".into();
+                    self.detail = snapshot.details;
+                    self.real_confirm_label = "确认还原目录".into();
+                    self.status = "请退出相关软件，核对源、目标和空间后确认。".into();
+                }
+                Err(e) => {
+                    self.page = Page::Details;
+                    self.heading = "还原预检未通过".into();
+                    self.summary = "未切换任何路径".into();
+                    self.detail = e;
+                }
+            },
+            Payload::Recovery(result) => {
+                self.page = Page::Recovery;
+                self.reset_rows()?;
+                self.pending_real = None;
+                self.restore_record = None;
+                match result {
+                    Ok(entries) => {
+                        self.recovery = entries;
+                        self.summary = format!(
+                            "{} 条事务 · 选择一项核对；不会自动修改文件",
+                            self.recovery.len()
+                        );
+                        let entries = self.recovery.clone();
+                        for (i, entry) in entries.iter().enumerate() {
+                            self.row(
+                                format!("operation/{i}"),
+                                entry
+                                    .summary
+                                    .as_ref()
+                                    .map(|s| phase_label(s.phase).into())
+                                    .unwrap_or_else(|_| "事务异常 · 需人工核对".into()),
+                                entry.root.clone(),
+                                "打开详情后单独确认检查与恢复".into(),
+                                String::new(),
+                            )?;
+                        }
+                    }
+                    Err(e) => {
+                        self.summary = "事务记录无法读取".into();
+                        self.status = e;
+                    }
+                }
+            }
+            Payload::RealProgress(value) => {
+                self.status = value;
+            }
+            Payload::RealDone(details, failed, completed) => {
+                self.real_work = false;
+                self.pending_real = None;
+                self.restore_record = None;
+                self.selected.clear();
+                self.report = Report::default();
+                self.update_selection_summary();
+                self.page = Page::Details;
+                self.heading = if failed {
+                    "目录操作未完成"
+                } else {
+                    "目录操作已完成"
+                }
+                .into();
+                self.summary = format!(
+                    "已完成 {completed} 项操作 · 原始备份默认保留{}",
+                    if failed {
+                        "；请核对失败及未执行项目。"
+                    } else {
+                        "。"
+                    }
+                );
+                self.detail = details;
+                self.status =
+                    "需要再次迁移请重新扫描；中断项目可在“恢复任务”核对，不要手动删除副本。".into();
+            }
+            Payload::CleanupReady(result) => {
+                self.pending_cleanup = None;
+                self.cleanup_ack = false;
+                match result {
+                    Ok(plan) => {
+                        self.page = Page::CleanupReview;
+                        self.heading = if plan.kind() == CleanupKind::Backup {
+                            "验收并清理旧备份"
+                        } else {
+                            "确认移除过时记录"
+                        }
+                        .into();
+                        self.summary = "请核对下面的路径与清理范围，勾选确认后才会执行。".into();
+                        self.detail = plan.description();
+                        self.status = "尚未清理任何内容；可返回迁移记录。".into();
+                        self.pending_cleanup = Some(plan);
+                    }
+                    Err(e) => {
+                        self.page = Page::Details;
+                        self.heading = "清理预检未通过".into();
+                        self.detail = e;
+                        self.status = "未删除数据或记录；核对原因后再重试。".into();
+                    }
+                }
+            }
+            Payload::CleanupDone(result) => {
+                self.page = Page::Details;
+                self.real_work = false;
+                self.pending_cleanup = None;
+                self.cleanup_ack = false;
+                self.restore_record = None;
+                match result {
+                    Ok(message) => {
+                        self.heading = "清理已完成".into();
+                        self.detail = message;
+                        self.summary = "仅处理了确认范围内的 1 项。".into();
+                        self.status = "返回迁移记录可刷新备份与账本状态。".into();
+                    }
+                    Err(e) => {
+                        self.heading = "清理未完成".into();
+                        self.detail = e;
+                        self.summary = "已停止；未删除部分及清理日志保留。".into();
+                        self.status =
+                            "请返回同一条记录，重新检查备份清理以继续。已删除的备份内容无法撤销。"
+                                .into();
+                    }
+                }
+            }
+            Payload::Error(e) => self.status = e,
+            Payload::LabProgress(phase) => {
+                self.status = stage_label(&phase);
+            }
+            Payload::Lab(result) => {
+                self.lab_work = false;
+                self.page = Page::Lab;
+                match result {
+                    Ok(snapshot) => {
+                        self.lab_path = snapshot.root;
+                        self.lab_valid = true;
+                        self.lab_phase = snapshot.phase;
+                        self.heading = "测试实验室 · 仅操作新建数据".into();
+                        self.summary = phase_label(snapshot.phase).into();
+                        self.status = if snapshot.details.starts_with("操作未完成") {
+                            "操作未完成。请查看原因，再检查并恢复；不要手动删掉副本。".into()
+                        } else {
+                            "测试副本和状态文件均保留；真实用户目录迁移仍未开放。".into()
+                        };
+                        self.detail = snapshot.details;
+                    }
+                    Err(error) => {
+                        self.lab_valid = false;
+                        self.summary = "实验室无法操作，未扩大操作范围".into();
+                        self.detail = error;
+                        self.status = "请确认实验室路径及状态；损坏或身份不明时仅保留现场。".into();
+                    }
+                }
+            }
+        }
+        if terminal {
+            self.busy = false;
+            self.cancelling = false;
+            if matches!(self.page, Page::Details) {
+                self.real_work = false;
+            }
+        }
+        self.notify()
+    }
+    pub fn select(&mut self, id: &str) -> VmResult {
+        if self.page == Page::Junk && !self.busy {
+            if let Some(index) = id
+                .strip_prefix("junk/")
+                .and_then(|s| s.parse::<usize>().ok())
+            {
+                if !self.junk_selected.remove(&index) {
+                    self.junk_selected.insert(index);
+                }
+                self.status = format!(
+                    "已勾选 {} 类；先检查清理范围，再确认删除。",
+                    self.junk_selected.len()
+                );
+                return self.refresh_selection(id);
+            }
+        }
+        if self.busy {
+            return self.refresh_selection("");
+        }
+        if let Some(root) = id.strip_prefix("target/") {
+            if self.busy {
+                return Ok(());
+            }
+            if let Some(volume) = self.volumes.iter().find(|v| v.root == root).cloned() {
+                self.target_base = self
+                    .preferences
+                    .destination
+                    .as_ref()
+                    .filter(|d| d.volume_guid == volume.guid && d.volume_serial == volume.serial)
+                    .map(|d| d.base.clone());
+                self.target_volume = Some(volume);
+                self.pending_real = None;
+                self.update_targets()?;
+                self.status = "目标位置已选择；预检和执行前会再次核对卷身份。".into();
+            }
+            return self.notify();
+        } else if self.page == Page::Records {
+            if let Some(r) = id
+                .strip_prefix("record/")
+                .and_then(|v| v.parse::<usize>().ok())
+                .and_then(|i| self.records.get(i))
+            {
+                self.restore_record = Some(r.clone());
+                self.summary = if self.retained_only.contains(r.text("RustOperationId")) {
+                    "已还原到原位置；验证软件正常后，可检查并清理迁移时的旧备份。"
+                } else if r.text("RustOperationId").is_empty() {
+                    "可检查历史还原方案；使用当前目标数据还原，不依赖已清理的旧备份或文本日志。"
+                } else {
+                    "可检查还原方案、验收后清理旧备份，或核对是否为过时记录。"
+                }
+                .into();
+                self.detail = format!("目录\n{}\n\n原始位置\n{}\n\n目标位置\n{}\n\n备份位置\n{}\n\n迁移时间\n{}\n\n备份状态\n{}\n\n核验记录\n{}\n\n记录仅供核对，不代表当前目录、映射或备份健康。", r.text("Name"), r.text("SrcPath"), r.text("DstPath"), missing_label(r.text("BakPath")), missing_label(r.text("MigratedAt")), backup_label(r.text("BackupState")), verify_label(r.text("VerifyState")));
+                self.page = Page::Details;
+                self.heading = if self.retained_only.contains(r.text("RustOperationId")) {
+                    "已还原 · 保留备份"
+                } else if r.text("RustOperationId").is_empty() {
+                    "历史迁移记录"
+                } else {
+                    "迁移记录详情"
+                }
+                .into();
+            }
+        } else if self.page == Page::Recovery {
+            if let Some(entry) = id
+                .strip_prefix("operation/")
+                .and_then(|s| s.parse::<usize>().ok())
+                .and_then(|i| self.recovery.get(i))
+            {
+                self.page = Page::RealReview;
+                self.heading = "核对事务并确认恢复".into();
+                self.summary = "先检查现场；无法确定时停止并保留所有副本。".into();
+                self.detail = match &entry.summary {
+                    Ok(s) => s.details.clone(),
+                    Err(e) => e.clone(),
+                };
+                self.pending_real = entry
+                    .summary
+                    .as_ref()
+                    .ok()
+                    .map(|_| RealAction::Recover(entry.root.clone()));
+                self.real_confirm_label = "确认检查并恢复".into();
+            }
+        } else if self.page == Page::Scan {
+            if !self
+                .report
+                .candidates
+                .iter()
+                .any(|c| path::key(&c.source).as_deref() == Ok(id))
+            {
+                return Ok(());
+            }
+            if !self.selected.remove(id) {
+                self.selected.insert(id.into());
+            }
+            self.status = "勾选仅用于只读预检，可随时取消；不会开始迁移。".into();
+        }
+        self.refresh_selection(id)
+    }
+    fn refresh_selection(&mut self, active: &str) -> VmResult {
+        self.update_selection_summary();
+        for index in 0..self.rows.len() {
+            let row = self.rows.get(index).unwrap();
+            let selected = if self.page == Page::Junk {
+                row.borrow()
+                    .id
+                    .strip_prefix("junk/")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .is_some_and(|i| self.junk_selected.contains(&i))
+            } else if self.page == Page::Scan {
+                self.selected.contains(&row.borrow().id)
+            } else {
+                row.borrow().id == active
+            };
+            row.borrow_mut().selected = selected;
+            let change = self.rows.update(index, &[])?;
+            for cx in &self.contexts {
+                cx.notify_list(page::ROWS, &change)?;
+            }
+        }
+        self.notify()
+    }
+    pub fn cancel(&mut self) {
+        self.cancel_flag.store(true, Ordering::Release);
+        self.cancelling = true;
+        self.status = "正在停止任务，等待当前读取完成…".into();
+        let _ = self.notify();
+    }
+    fn update_selection_summary(&mut self) {
+        let bytes: u64 = self
+            .report
+            .candidates
+            .iter()
+            .filter(|c| path::key(&c.source).is_ok_and(|id| self.selected.contains(&id)))
+            .map(|c| c.stats.bytes)
+            .sum();
+        self.selection_summary =
+            format!("已勾选 {} 项 · {}", self.selected.len(), format_size(bytes));
+    }
+    pub fn shutdown(&mut self) -> Option<JoinHandle<()>> {
+        self.cancel_flag.store(true, Ordering::Release);
+        self.worker.take()
+    }
+    pub fn set_initial_lab(&mut self, root: String) {
+        self.lab_path = root;
+    }
+    pub fn set_focus_source(&mut self, source: String) {
+        if self.sandbox.is_none() {
+            self.focus_source = Some(source);
+            self.account.push_str(" · 单目录扫描");
+            self.summary = "只检查指定的用户目录，仍需勾选、预检和确认。".into();
+        }
+    }
+    pub fn request_close(&mut self) -> bool {
+        if self.busy && (self.lab_work || self.real_work) {
+            self.close_prompt = true;
+            self.page = Page::Details;
+            self.heading = "停止当前任务并关闭？".into();
+            self.summary = "复制会停止，已经公开的路径不会用旧备份覆盖。".into();
+            self.detail = format!("实验室\n{}\n\n关闭后保留状态和所有副本；下次打开此实验室，使用“检查并恢复”核对现场。\n\n关键路径切换如果已经开始，会先完成可恢复边界，再结束后台工作。", self.lab_path);
+            if self.real_work {
+                self.detail = "关闭后保留事务状态、原始备份和目标副本。下次启动打开“恢复任务”，选择对应事务核对。\n\n一项中断后不会继续后续目录；已经公开的数据不会用旧备份覆盖。关键路径切换若已开始，会先完成可恢复边界。".into();
+            }
+            let _ = self.notify();
+            false
+        } else {
+            self.cancel_flag.store(true, Ordering::Release);
+            true
+        }
+    }
+    fn run_lab(&mut self, action: LabAction, root: String) -> VmResult {
+        self.nav_context = Page::Lab;
+        self.page = Page::Lab;
+        self.lab_work = true;
+        self.heading = "测试实验室 · 正在执行".into();
+        self.status = "正在核对实验室归属、卷身份和状态…".into();
+        self.start(move |generation, cancel, sender| {
+            let opened = match action {
+                LabAction::Create => Lab::create(&std::env::temp_dir(), &std::env::temp_dir()),
+                _ => Lab::open(Path::new(&root)),
+            };
+            let result = opened.and_then(|lab| {
+                let progress = |phase: &str| {
+                    sender(Message {
+                        generation,
+                        payload: Payload::LabProgress(phase.into()),
+                    })
+                };
+                let options = RunOptions {
+                    cancel: &cancel,
+                    progress: &progress,
+                    checkpoint: &lab::no_checkpoint,
+                };
+                let result = match action {
+                    LabAction::Create | LabAction::Inspect => lab.summary(),
+                    LabAction::Migrate => lab.migrate(&options),
+                    LabAction::Restore => lab.restore(&options),
+                    LabAction::Recover => lab.recover(&options),
+                };
+                match result {
+                    Ok(summary) => Ok(summary),
+                    Err(error) => {
+                        let mut summary = lab
+                            .summary()
+                            .map_err(|diagnostic| format!("{error}\n\n状态诊断：{diagnostic}"))?;
+                        summary.details = format!("操作未完成\n{error}\n\n{}", summary.details);
+                        Ok(summary)
+                    }
+                }
+            });
+            Payload::Lab(result)
+        })
+    }
+    fn run_real(&mut self, action: RealAction) -> VmResult {
+        self.nav_context = match &action {
+            RealAction::Migrate(..) => Page::Scan,
+            RealAction::Restore(..) | RealAction::LegacyRestore(..) => Page::Records,
+            RealAction::Recover(..) => Page::Recovery,
+        };
+        self.page = Page::Details;
+        self.real_work = true;
+        self.restore_record = None;
+        self.heading = "正在处理目录".into();
+        self.summary = "逐项预检并执行；失败或停止后保留现场，暂停后续项目。".into();
+        self.start(move |generation, cancel, sender| {
+            let emit = |value: String| {
+                sender(Message {
+                    generation,
+                    payload: Payload::RealProgress(value),
+                })
+            };
+            let mut results = vec![];
+            let mut failed = false;
+            let mut completed = 0;
+            let restore = matches!(&action, RealAction::Restore(_));
+            match action {
+                RealAction::LegacyRestore(record,capacity) => {
+                    let progress=|phase:&str|emit(stage_label(phase));
+                    let options=RunOptions{cancel:&cancel,progress:&progress,checkpoint:&lab::no_checkpoint};
+                    let result=legacy::prepare(&record,&capacity,&cancel).and_then(|op|op.restore(&options));
+                    failed=result.is_err();completed=usize::from(!failed);
+                    results.push(result.map(|s|s.details).unwrap_or_else(|e|format!("历史还原未完成\n{e}\n请在恢复任务检查状态。")));
+                }
+                RealAction::Migrate(candidates, target, policy) => {
+                    let user = native::user_context();
+                    let mut processed = 0;
+                    for (i, candidate) in candidates.iter().enumerate() {
+                        if cancel.load(Ordering::Acquire) {
+                            failed = true;
+                            results.push("已停止，后续项目未执行".into());
+                            break;
+                        }
+                        processed += 1;
+                        emit(format!(
+                            "第 {} / {} 项 · {} · 重新预检",
+                            i + 1,
+                            candidates.len(),
+                            candidate.name
+                        ));
+                        let result = (|| {
+                            let user = user.as_ref().map_err(Clone::clone)?;
+                            let baseline_start = std::time::Instant::now();
+                            let mut last_baseline = baseline_start;
+                            emit(format!("第 {} 项 · {} · 完整读取元数据与权限（尚未改名或复制）", i + 1, candidate.name));
+                            let operation = Operation::prepare_with_policy_progress(user, candidate, &target, &cancel, &policy, |count| {
+                                if last_baseline.elapsed() >= std::time::Duration::from_millis(120) {
+                                    last_baseline = std::time::Instant::now();
+                                    emit(format!("第 {} 项 · {} · 完整核验 {count} 个条目 · 已耗时 {:.1} 秒（尚未改名或复制）", i + 1, candidate.name, baseline_start.elapsed().as_secs_f64()));
+                                }
+                            })?;
+                            let root = operation.root().display().to_string();
+                            let progress = |phase: &str| {
+                                emit(format!(
+                                    "第 {} 项 · {} · {}",
+                                    i + 1,
+                                    candidate.name,
+                                    stage_label(phase)
+                                ))
+                            };
+                            let options = RunOptions {
+                                cancel: &cancel,
+                                progress: &progress,
+                                checkpoint: &lab::no_checkpoint,
+                            };
+                            operation
+                                .migrate(&options)
+                                .map(|summary| {
+                                    format!(
+                                        "已完成 · {}\n{}\n事务：{root}",
+                                        candidate.source, summary.details
+                                    )
+                                })
+                                .map_err(|e| format!("{e}\n事务：{root}"))
+                        })();
+                        match result {
+                            Ok(value) => {
+                                completed += 1;
+                                results.push(value);
+                            }
+                            Err(e) => {
+                                failed = true;
+                                results.push(format!(
+                                    "未完成 · {}\n{e}\n后续项目未执行。",
+                                    candidate.source
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                    for candidate in &candidates[processed..] {
+                        results.push(format!("未执行 · {}", candidate.source));
+                    }
+                }
+                RealAction::Restore(root) | RealAction::Recover(root) => {
+                    let progress = |phase: &str| emit(stage_label(phase));
+                    let options = RunOptions {
+                        cancel: &cancel,
+                        progress: &progress,
+                        checkpoint: &lab::no_checkpoint,
+                    };
+                    let result = Operation::open(Path::new(&root)).and_then(|op| {
+                        if restore {
+                            op.restore(&options)
+                        } else {
+                            op.recover(&options)
+                        }
+                    });
+                    failed = result.is_err();
+                    completed = usize::from(!failed);
+                    results.push(match result {
+                        Ok(s) => s.details,
+                        Err(e) => format!("操作未完成\n{e}\n事务：{root}"),
+                    });
+                }
+            }
+            Payload::RealDone(results.join("\n\n────────\n\n"), failed, completed)
+        })
+    }
+}
+impl DeskVm for Desk {
+    type RowsItem = Row;
+    type TargetRowsItem = Row;
+    fn junk_nav_class(&self) -> &str {
+        if self.nav_context == Page::Junk {
+            "nav nav-active"
+        } else {
+            "nav"
+        }
+    }
+    fn junk_page(&self) -> bool {
+        self.page == Page::Junk && !self.busy
+    }
+    fn junk_review(&self) -> bool {
+        self.page == Page::JunkReview && !self.busy && !self.close_prompt
+    }
+    fn can_show_junk_issues(&self) -> bool {
+        self.junk_page()
+            && self
+                .junk_snapshot
+                .as_ref()
+                .is_some_and(|s| !s.issues.is_empty())
+    }
+    fn junk_diagnostics(&self) -> bool {
+        self.page == Page::Details
+            && self.nav_context == Page::Junk
+            && !self.busy
+            && self.junk_snapshot.is_some()
+    }
+    fn can_review_junk(&self) -> bool {
+        self.junk_page() && !self.junk_selected.is_empty() && self.junk_snapshot.is_some()
+    }
+    fn can_confirm_junk(&self) -> bool {
+        self.junk_review() && self.junk_ack && self.junk_plan.is_some() && self.sandbox.is_none()
+    }
+    fn junk_ack(&self) -> bool {
+        self.junk_ack
+    }
+    fn set_junk_ack(&mut self, value: bool, _: &VmContext) -> VmResult {
+        if self.junk_review() {
+            self.junk_ack = value;
+        }
+        self.notify()
+    }
+    fn keep_logs(&self) -> bool {
+        self.keep_logs
+    }
+    fn set_keep_logs(&mut self, value: bool, _: &VmContext) -> VmResult {
+        if !self.busy {
+            self.keep_logs = value;
+        }
+        self.notify()
+    }
+    fn app_version(&self) -> &str {
+        concat!("v", env!("CARGO_PKG_VERSION"))
+    }
+    fn scan_nav_class(&self) -> &str {
+        if self.nav_context == Page::Scan {
+            "nav nav-active"
+        } else {
+            "nav"
+        }
+    }
+    fn settings_nav_class(&self) -> &str {
+        if self.nav_context == Page::Settings {
+            "nav nav-active"
+        } else {
+            "nav"
+        }
+    }
+    fn records_nav_class(&self) -> &str {
+        if self.nav_context == Page::Records {
+            "nav nav-active"
+        } else {
+            "nav"
+        }
+    }
+    fn recovery_nav_class(&self) -> &str {
+        if self.nav_context == Page::Recovery {
+            "nav nav-active"
+        } else {
+            "nav"
+        }
+    }
+    fn lab_nav_class(&self) -> &str {
+        if self.nav_context == Page::Lab {
+            "nav nav-active"
+        } else {
+            "nav"
+        }
+    }
+    fn show_empty(&self) -> bool {
+        matches!(
+            self.page,
+            Page::Scan | Page::Records | Page::Recovery | Page::Junk
+        ) && self.rows.is_empty()
+            && !self.busy
+    }
+    fn show_loading(&self) -> bool {
+        matches!(
+            self.page,
+            Page::Scan | Page::Records | Page::Recovery | Page::Junk
+        ) && self.rows.is_empty()
+            && self.busy
+    }
+    fn empty_title(&self) -> &str {
+        match self.page {
+            Page::Junk => "先扫描，再选择清理类别",
+            Page::Records => "暂无迁移记录",
+            Page::Recovery => "暂无事务记录",
+            _ if self.report.elapsed_ms > 0 => "没有发现符合条件的大目录",
+            _ => "从一次扫描开始",
+        }
+    }
+    fn empty_message(&self) -> &str {
+        match self.page {
+            Page::Junk => "扫描八类缓存和迁移日志；勾选类别、核对路径并确认后才会删除。",
+            Page::Records => "完成迁移后，可以在这里核对记录和检查还原方案。",
+            Page::Recovery => "中断任务的状态会保存在这里，核对后再确认恢复。",
+            _ => "查找占用空间的文件夹，勾选后检查迁移方案。确认之前不会移动文件。",
+        }
+    }
+    fn target_rows(&self) -> &StableList<Row> {
+        &self.target_rows
+    }
+    fn settings_page(&self) -> bool {
+        self.page == Page::Settings
+    }
+    fn settings_baseline(&self) -> &str {
+        &self.settings_baseline
+    }
+    fn set_settings_baseline(&mut self, value: String, _: &VmContext) -> VmResult {
+        if !self.busy {
+            self.settings_baseline = value;
+        }
+        self.notify()
+    }
+    fn settings_entries(&self) -> &str {
+        &self.settings_entries
+    }
+    fn set_settings_entries(&mut self, value: String, _: &VmContext) -> VmResult {
+        if !self.busy {
+            self.settings_entries = value;
+        }
+        self.notify()
+    }
+    fn settings_directory(&self) -> &str {
+        &self.settings_directory
+    }
+    fn set_settings_directory(&mut self, value: String, _: &VmContext) -> VmResult {
+        if !self.busy {
+            self.settings_directory = value;
+        }
+        self.notify()
+    }
+    fn rows(&self) -> &StableList<Row> {
+        &self.rows
+    }
+    fn account(&self) -> &str {
+        &self.account
+    }
+    fn heading(&self) -> &str {
+        &self.heading
+    }
+    fn summary(&self) -> &str {
+        &self.summary
+    }
+    fn detail(&self) -> &str {
+        &self.detail
+    }
+    fn status(&self) -> &str {
+        if self.page == Page::Scan && !self.busy && !self.settings_issue.is_empty() {
+            return "设置文件需要处理；迁移已暂停。请打开“设置”查看原因并保存。";
+        }
+        &self.status
+    }
+    fn busy(&self) -> bool {
+        self.busy && !self.cancelling
+    }
+    fn idle(&self) -> bool {
+        !self.busy
+    }
+    fn can_preview(&self) -> bool {
+        !self.busy
+            && !self.report.cancelled
+            && !self.selected.is_empty()
+            && self.selected.iter().all(|id| {
+                self.report
+                    .candidates
+                    .iter()
+                    .any(|c| path::key(&c.source).as_deref() == Ok(id.as_str()))
+            })
+            && self.settings_issue.is_empty()
+            && self.target_volume.is_some()
+            && self.page == Page::Scan
+    }
+    fn target(&self) -> &str {
+        &self.target
+    }
+    fn selection_summary(&self) -> &str {
+        &self.selection_summary
+    }
+    fn show_list(&self) -> bool {
+        !self.rows.is_empty()
+            && matches!(
+                self.page,
+                Page::Scan | Page::Records | Page::Recovery | Page::Junk
+            )
+    }
+    fn show_details(&self) -> bool {
+        matches!(
+            self.page,
+            Page::Details
+                | Page::Lab
+                | Page::LabReview
+                | Page::RealReview
+                | Page::CleanupReview
+                | Page::JunkReview
+        )
+    }
+    fn scan_page(&self) -> bool {
+        self.page == Page::Scan
+    }
+    fn real_review(&self) -> bool {
+        self.page == Page::RealReview && !self.close_prompt
+    }
+    fn can_confirm_real(&self) -> bool {
+        self.real_review() && !self.busy && self.pending_real.is_some() && self.sandbox.is_none()
+    }
+    fn can_restore_real(&self) -> bool {
+        self.page == Page::Details
+            && !self.busy
+            && self.sandbox.is_none()
+            && self
+                .restore_record
+                .as_ref()
+                .is_some_and(|r| r.known_states())
+            && !self
+                .restore_record
+                .as_ref()
+                .is_some_and(|r| self.retained_only.contains(r.text("RustOperationId")))
+    }
+    fn record_actions(&self) -> bool {
+        self.page == Page::Details
+            && !self.busy
+            && self.sandbox.is_none()
+            && self
+                .restore_record
+                .as_ref()
+                .is_some_and(|r| r.known_states())
+    }
+    fn can_remove_record(&self) -> bool {
+        self.record_actions()
+            && !self
+                .restore_record
+                .as_ref()
+                .is_some_and(|r| self.retained_only.contains(r.text("RustOperationId")))
+    }
+    fn records_context(&self) -> bool {
+        self.nav_context == Page::Records
+            && !self.busy
+            && matches!(self.page, Page::Details | Page::CleanupReview)
+    }
+    fn cleanup_review(&self) -> bool {
+        self.page == Page::CleanupReview && !self.busy && !self.close_prompt
+    }
+    fn can_confirm_cleanup(&self) -> bool {
+        self.cleanup_review()
+            && self.cleanup_ack
+            && self.pending_cleanup.is_some()
+            && self.sandbox.is_none()
+    }
+    fn cleanup_ack(&self) -> bool {
+        self.cleanup_ack
+    }
+    fn set_cleanup_ack(&mut self, value: bool, _: &VmContext) -> VmResult {
+        if self.cleanup_review() {
+            self.cleanup_ack = value;
+        }
+        self.notify()
+    }
+    fn cleanup_ack_label(&self) -> &str {
+        if self
+            .pending_cleanup
+            .as_ref()
+            .is_some_and(|p| p.kind() == CleanupKind::Backup)
+        {
+            "我已验证软件运行正常，确认删除旧备份（不可撤销）"
+        } else {
+            "我已核对记录及联接处理范围，确认保留实体数据"
+        }
+    }
+    fn cleanup_confirm_label(&self) -> &str {
+        if self
+            .pending_cleanup
+            .as_ref()
+            .is_some_and(|p| p.kind() == CleanupKind::Backup)
+        {
+            "删除这份旧备份"
+        } else {
+            "移除这条过时记录"
+        }
+    }
+    fn real_confirm_label(&self) -> &str {
+        &self.real_confirm_label
+    }
+    fn lab_page(&self) -> bool {
+        self.page == Page::Lab && !self.close_prompt
+    }
+    fn lab_review(&self) -> bool {
+        self.page == Page::LabReview && !self.close_prompt
+    }
+    fn close_prompt(&self) -> bool {
+        self.close_prompt
+    }
+    fn can_lab_migrate(&self) -> bool {
+        !self.busy
+            && self.lab_valid
+            && self.lab_phase.is_none()
+            && self.page == Page::Lab
+            && !self.close_prompt
+    }
+    fn can_lab_restore(&self) -> bool {
+        !self.busy
+            && self.lab_valid
+            && self.lab_phase == Some(Phase::Migrated)
+            && self.page == Page::Lab
+            && !self.close_prompt
+    }
+    fn can_lab_recover(&self) -> bool {
+        !self.busy
+            && self.lab_valid
+            && self.lab_phase.is_some()
+            && self.page == Page::Lab
+            && !self.close_prompt
+    }
+    fn confirm_label(&self) -> &str {
+        &self.confirm_label
+    }
+    fn lab_path(&self) -> &str {
+        &self.lab_path
+    }
+    fn set_lab_path(&mut self, value: String, _: &VmContext) -> VmResult {
+        if !self.busy && value != self.lab_path {
+            self.lab_path = value;
+            self.lab_valid = false;
+            self.lab_phase = None;
+        }
+        self.notify()
+    }
+    fn on_view_connect(&mut self, cx: &VmContext) -> VmResult {
+        self.contexts.push(cx.clone());
+        Ok(())
+    }
+    fn on_view_disconnect(&mut self, cx: &VmContext) {
+        self.contexts.retain(|c| !c.same_connections(cx));
+    }
+    fn invoke(&mut self, command: DeskCommand, _: &VmContext) -> VmResult {
+        if self.busy
+            && !matches!(
+                command,
+                DeskCommand::Cancel | DeskCommand::ConfirmClose | DeskCommand::ContinueTask
+            )
+        {
+            return Ok(());
+        }
+        match command {
+            DeskCommand::ShowJunkIssues => {
+                if !self.can_show_junk_issues() {
+                    return Ok(());
+                }
+                if let Some(snapshot) = &self.junk_snapshot {
+                    self.page = Page::Details;
+                    self.heading = "扫描详情 · 跳过与未扫描项".into();
+                    self.summary = "最多显示 40 条提示；返回后保留扫描结果和勾选。".into();
+                    self.detail=format!("读取失败：可能是访问权限、文件占用或扫描期间文件变化；对应文件未列入清理。\n保护跳过：不进入链接或重解析点。\n扫描上限：本次仅列出已核对的部分文件，未列出内容保留。\n\n{}",snapshot.issues.join("\n\n"));
+                    self.status =
+                        "这些提示不会阻止已列出文件的清理；本页只展示原因，不执行删除。".into();
+                }
+            }
+            DeskCommand::BackJunkResults => {
+                if !self.junk_diagnostics() {
+                    return Ok(());
+                }
+                self.page = Page::Junk;
+                self.heading = "垃圾与日志清理".into();
+                self.summary = format!(
+                    "{} 类可清理文件 · 已勾选 {} 类",
+                    self.junk_snapshot
+                        .as_ref()
+                        .map_or(0, |s| s.categories.len()),
+                    self.junk_selected.len()
+                );
+                self.status = "扫描结果与勾选已保留；可检查清理范围，或查看扫描详情。".into();
+            }
+            DeskCommand::ShowJunk => {
+                self.nav_context = Page::Junk;
+                self.page = Page::Junk;
+                self.pending_real = None;
+                self.restore_record = None;
+                self.junk_plan = None;
+                self.junk_ack = false;
+                self.junk_snapshot = None;
+                self.junk_selected.clear();
+                self.reset_rows()?;
+                self.heading = "垃圾与日志清理".into();
+                self.summary = "八类缓存与迁移日志；先扫描，再勾选并确认。".into();
+                self.status = "删除不可撤销；不清理文档、下载、浏览器登录数据或迁移目标。".into();
+            }
+            DeskCommand::ScanJunk => {
+                self.page = Page::Junk;
+                self.nav_context = Page::Junk;
+                self.reset_rows()?;
+                self.junk_snapshot = None;
+                self.junk_plan = None;
+                self.junk_selected.clear();
+                self.junk_ack = false;
+                self.heading = "正在扫描垃圾与日志".into();
+                self.summary = "只读扫描；可随时停止。".into();
+                let user = self.user.clone();
+                return self.start(move |generation, cancel, sender| {
+                    Payload::JunkScanned(user.and_then(|user| {
+                        junk::scan(&user, &cancel, &|count| {
+                            sender(Message {
+                                generation,
+                                payload: Payload::RealProgress(format!(
+                                    "已检查 {count} 个缓存条目"
+                                )),
+                            });
+                        })
+                    }))
+                });
+            }
+            DeskCommand::ReviewJunk => {
+                if !self.can_review_junk() {
+                    return Ok(());
+                }
+                let selected = self.junk_selected.iter().copied().collect::<Vec<_>>();
+                if let Some(snapshot) = &self.junk_snapshot {
+                    match junk::plan(snapshot, &selected, self.keep_logs) {
+                        Ok(plan) => {
+                            self.detail = plan.description();
+                            self.junk_plan = Some(plan);
+                            self.junk_ack = false;
+                            self.page = Page::JunkReview;
+                            self.heading = "确认垃圾清理范围".into();
+                            self.summary = "仅处理勾选类别的扫描快照。".into();
+                            self.status = "请核对路径和影响，勾选确认后才会删除文件。".into();
+                        }
+                        Err(e) => self.status = e,
+                    }
+                }
+            }
+            DeskCommand::ConfirmJunk => {
+                if !self.can_confirm_junk() {
+                    return Ok(());
+                }
+                let Some(plan) = self.junk_plan.take() else {
+                    return Ok(());
+                };
+                let user = self.user.clone();
+                self.page = Page::Details;
+                self.real_work = true;
+                self.junk_ack = false;
+                self.heading = "正在清理已确认的文件".into();
+                self.status = "可停止；已删除文件不可恢复，尚未删除部分保留。".into();
+                return self.start(move |generation, cancel, sender| {
+                    Payload::JunkDone(user.and_then(|user| {
+                        junk::execute(&user, &plan, &cancel, &|count| {
+                            sender(Message {
+                                generation,
+                                payload: Payload::RealProgress(format!(
+                                    "已删除 {count} 个缓存文件"
+                                )),
+                            });
+                        })
+                    }))
+                });
+            }
+            DeskCommand::RequestCleanBackup | DeskCommand::RequestRemoveRecord => {
+                if !self.record_actions() {
+                    return Ok(());
+                }
+                let Some(record) = self.restore_record.clone() else {
+                    return Ok(());
+                };
+                let user = self.user.clone();
+                let kind = if matches!(command, DeskCommand::RequestCleanBackup) {
+                    CleanupKind::Backup
+                } else {
+                    CleanupKind::Record
+                };
+                self.pending_cleanup = None;
+                self.cleanup_ack = false;
+                self.heading = "正在检查清理范围".into();
+                return self.start(move |_, _, _| {
+                    Payload::CleanupReady(user.and_then(|u| cleanup::preview(&u, &record, kind)))
+                });
+            }
+            DeskCommand::ConfirmCleanup => {
+                if !self.can_confirm_cleanup() {
+                    return Ok(());
+                }
+                let Some(plan) = self.pending_cleanup.take() else {
+                    return Ok(());
+                };
+                let user = self.user.clone();
+                self.page = Page::Details;
+                self.real_work = true;
+                self.cleanup_ack = false;
+                self.heading = "正在清理已确认的项目".into();
+                self.status = "可停止；删除不会回滚，尚未删除部分与日志保留。".into();
+                return self.start(move |generation, cancel, sender| {
+                    let progress = |count| {
+                        if count % 64 == 0 {
+                            sender(Message {
+                                generation,
+                                payload: Payload::RealProgress(format!(
+                                    "已删除 {count} 个备份条目；当前目标数据保持不变"
+                                )),
+                            });
+                        }
+                    };
+                    Payload::CleanupDone(
+                        user.and_then(|u| cleanup::execute(&u, &plan, &cancel, &progress)),
+                    )
+                });
+            }
+            DeskCommand::ContinueTask => {
+                self.close_prompt = false;
+                self.page = if self.lab_work {
+                    Page::Lab
+                } else {
+                    Page::Details
+                };
+                self.heading = "当前任务与恢复说明".into();
+            }
+            DeskCommand::ConfirmReal => {
+                if !self.can_confirm_real() {
+                    return Ok(());
+                }
+                if let Some(action) = self.pending_real.take() {
+                    return self.run_real(action);
+                }
+            }
+            DeskCommand::RequestRestoreReal => {
+                if !self.can_restore_real() {
+                    return Ok(());
+                }
+                let Some(record) = self.restore_record.clone() else {
+                    return Ok(());
+                };
+                self.pending_real = None;
+                self.page = Page::Details;
+                self.heading = "正在检查还原方案".into();
+                if record.text("RustOperationId").is_empty() {
+                    let capacity = self.preferences.capacity.clone();
+                    return self.start(move |_, cancel, _| {
+                        Payload::LegacyRestoreReady(
+                            legacy::preview(&record, &capacity, &cancel)
+                                .map(|summary| (record, capacity, summary)),
+                        )
+                    });
+                }
+                return self.start(move |_, cancel, _| {
+                    Payload::RestoreReady((|| {
+                        let op = Operation::from_record(&record)?;
+                        let summary = op.preview_restore(&cancel)?;
+                        Ok((op.root().display().to_string(), summary))
+                    })())
+                });
+            }
+            DeskCommand::ShowRecovery => {
+                self.nav_context = Page::Recovery;
+                self.pending_real = None;
+                self.restore_record = None;
+                self.page = Page::Recovery;
+                self.heading = "恢复任务 · 先检查再确认".into();
+                self.summary = "正在读取当前账户的事务状态…".into();
+                self.reset_rows()?;
+                let user = self.user.clone();
+                return self.start(move |_, _, _| {
+                    Payload::Recovery(user.and_then(|u| transaction::discover(&u)))
+                });
+            }
+            DeskCommand::SelectAll | DeskCommand::ClearSelection => {
+                if self.page != Page::Scan {
+                    return Ok(());
+                }
+                self.selected = if matches!(command, DeskCommand::SelectAll) {
+                    self.report
+                        .candidates
+                        .iter()
+                        .filter_map(|c| path::key(&c.source).ok())
+                        .collect()
+                } else {
+                    HashSet::new()
+                };
+                return self.refresh_selection("");
+            }
+            DeskCommand::ShowLab => {
+                self.nav_context = Page::Lab;
+                self.close_prompt = false;
+                self.pending_lab = None;
+                self.page = Page::Lab;
+                self.heading = "测试实验室 · 不操作原有用户数据".into();
+                if !self.busy && !self.lab_path.is_empty() {
+                    return self.run_lab(LabAction::Inspect, self.lab_path.clone());
+                }
+                self.summary = "新建测试数据，或打开此前的实验室以检查恢复。".into();
+                self.detail = "实验室只接受自身新建并登记身份的目录。\n\n迁移会将测试源改名保留备份，再复制、核验并创建 Junction；还原会复制当前目标的新数据，而不是退回迁移时的旧备份。\n\n恢复会先检查现场，不能确定时保留副本并提示人工核对。\n\n新建按钮默认在 Windows 临时目录生成两组独立测试目录，不创建真实用户目录迁移任务。".into();
+            }
+            DeskCommand::CreateLab => return self.run_lab(LabAction::Create, String::new()),
+            DeskCommand::InspectLab => {
+                return self.run_lab(LabAction::Inspect, self.lab_path.clone())
+            }
+            DeskCommand::RequestMigrate
+            | DeskCommand::RequestRestore
+            | DeskCommand::RequestRecover => {
+                let (action, title, label) = match command {
+                    DeskCommand::RequestMigrate => {
+                        (LabAction::Migrate, "确认迁移测试数据", "确认迁移测试数据")
+                    }
+                    DeskCommand::RequestRestore => (
+                        LabAction::Restore,
+                        "确认还原当前测试数据",
+                        "确认还原测试数据",
+                    ),
+                    _ => (
+                        LabAction::Recover,
+                        "确认检查并恢复测试目录",
+                        "确认检查并恢复",
+                    ),
+                };
+                self.pending_lab = Some((action, self.lab_path.clone()));
+                self.page = Page::LabReview;
+                self.heading = title.into();
+                self.confirm_label = label.into();
+                self.summary =
+                    "仅限下列实验室。会短暂切换测试路径，备份和目标副本默认保留。".into();
+                self.detail = format!("确认操作前请核对这些路径。恢复不会用旧备份覆盖已经公开的新数据；无法确定时会停止。\n\n{}", self.detail);
+            }
+            DeskCommand::ConfirmLab => {
+                if self.page != Page::LabReview || self.close_prompt {
+                    return Ok(());
+                }
+                let Some((action, root)) = self.pending_lab.take() else {
+                    return Ok(());
+                };
+                return self.run_lab(action, root);
+            }
+            DeskCommand::ConfirmClose => {
+                if self.close_prompt {
+                    self.cancel_flag.store(true, Ordering::Release);
+                    let _ = self.dispatcher.close();
+                }
+            }
+            DeskCommand::Scan => return self.scan(),
+            DeskCommand::Cancel => self.cancel(),
+            DeskCommand::ShowScan => {
+                self.nav_context = Page::Scan;
+                self.pending_real = None;
+                self.restore_record = None;
+                self.page = Page::Scan;
+                self.heading = "大目录 · 按占用空间排序".into();
+                self.reset_rows()?;
+                self.sync_scan()?;
+                self.summary = format!(
+                    "{} 个候选目录 · 先选择目录，再检查迁移方案",
+                    self.report.candidates.len()
+                );
+                self.status = if self.report.cancelled {
+                    "上次扫描已停止；请重新扫描以检查迁移方案。".into()
+                } else if self.target_volume.is_some() {
+                    format!("{}；勾选目录后检查迁移方案。", self.target)
+                } else {
+                    "请先勾选目录，并在上方选择目标磁盘。".into()
+                };
+            }
+            DeskCommand::RefreshTargets => return self.refresh_targets(),
+            DeskCommand::ShowSettings => {
+                if let Ok(user) = &self.user {
+                    let file = settings::file(user);
+                    match settings::load_snapshot(&file) {
+                        Ok((settings, fingerprint)) => {
+                            self.preferences = settings;
+                            self.settings_fp = fingerprint;
+                            self.settings_issue.clear();
+                        }
+                        Err(error) => {
+                            self.settings_issue = error;
+                            self.settings_fp = settings::fingerprint(&file).ok().flatten();
+                        }
+                    }
+                }
+                self.pending_real = None;
+                self.restore_record = None;
+                self.page = Page::Settings;
+                self.nav_context = Page::Settings;
+                self.heading = "设置".into();
+                self.summary = "保存默认迁移位置，调整大目录核验容量。默认保留备份。".into();
+                self.settings_baseline = self.preferences.capacity.baseline_mib.to_string();
+                self.settings_entries = self.preferences.capacity.max_entries.to_string();
+                self.settings_directory = self
+                    .preferences
+                    .destination
+                    .as_ref()
+                    .map_or_else(String::new, |d| d.base.clone());
+                self.status = if self.settings_issue.is_empty() {
+                    "更改只影响之后新建的事务，保存后生效。".into()
+                } else {
+                    format!(
+                        "原设置不可用：{}。保存新设置时会保留原件副本。",
+                        self.settings_issue
+                    )
+                };
+            }
+            DeskCommand::UseCurrentTarget => {
+                if let Some(base) = &self.target_base {
+                    self.settings_directory = base.clone();
+                } else {
+                    self.status = "请先在扫描页选择磁盘。".into();
+                }
+            }
+            DeskCommand::ResetSettings => {
+                self.settings_baseline = "64".into();
+                self.settings_entries = "500000".into();
+                self.settings_directory.clear();
+                self.status = "已填入推荐值；点击保存才会生效。".into();
+            }
+            DeskCommand::SaveSettings => {
+                let user = self.user.clone();
+                let baseline = self.settings_baseline.clone();
+                let entries = self.settings_entries.clone();
+                let directory = self.settings_directory.trim().to_owned();
+                let expected = self.settings_fp;
+                return self.start(move |_, _, _| {
+                    Payload::SettingsSaved((|| {
+                        let user = user?;
+                        if !user.session_matches {
+                            return Err("会话账户不一致".into());
+                        }
+                        let capacity = settings::Capacity {
+                            baseline_mib: baseline
+                                .trim()
+                                .parse()
+                                .map_err(|_| "基线容量须为整数")?,
+                            max_entries: entries.trim().parse().map_err(|_| "条目上限须为整数")?,
+                        };
+                        capacity.validate()?;
+                        let destination = if directory.is_empty() {
+                            None
+                        } else {
+                            Some(settings::validate_target(&directory, None)?)
+                        };
+                        let preferences = Settings {
+                            version: 1,
+                            capacity,
+                            destination,
+                        };
+                        let file = settings::file(&user);
+                        settings::save(&file, &preferences, expected)?;
+                        settings::load_snapshot(&file)
+                    })())
+                });
+            }
+            DeskCommand::ShowRecords => {
+                self.nav_context = Page::Records;
+                self.pending_real = None;
+                self.restore_record = None;
+                let file = if let Some(root) = &self.sandbox {
+                    Path::new(root).join(".cdrive_migration_manifest.json")
+                } else {
+                    match &self.user {
+                        Ok(u) => Path::new(&u.profile).join(".cdrive_migration_manifest.json"),
+                        Err(e) => {
+                            self.status = e.clone();
+                            return self.notify();
+                        }
+                    }
+                };
+                self.page = Page::Records;
+                self.heading = "迁移记录 · 先核对再还原".into();
+                self.summary = "正在读取迁移账本…".into();
+                self.reset_rows()?;
+                let user = if self.sandbox.is_none() {
+                    self.user.clone().ok()
+                } else {
+                    None
+                };
+                return self.start(move |_, _, _| Payload::Records(load_records(&file, user)));
+            }
+            DeskCommand::Preview => {
+                if !self.can_preview() {
+                    return Ok(());
+                }
+                let candidates: Vec<_> = self
+                    .report
+                    .candidates
+                    .iter()
+                    .filter(|c| path::key(&c.source).is_ok_and(|id| self.selected.contains(&id)))
+                    .cloned()
+                    .collect();
+                let user = self.user.clone();
+                let target = self.target_volume.clone();
+                self.preview_candidates = candidates.clone();
+                self.preview_target = target.clone();
+                let policy = Policy {
+                    capacity: self.preferences.capacity.clone(),
+                    target_base: self.target_base.clone(),
+                };
+                self.preview_policy = policy.clone();
+                self.pending_real = None;
+                self.restore_record = None;
+                self.page = Page::Details;
+                self.heading = "正在检查迁移方案".into();
+                self.summary = "基础预检：重新统计目录，核对卷身份、冲突路径和空间…".into();
+                self.detail = "仅检查，不会复制、改名或创建目标目录。\n完整元数据、ADS、硬链接和权限基线在确认后、任何改名或复制之前建立；不支持的项目会保持原目录不动并停止。".into();
+                return self.start(move |generation, cancel, sender| {
+                    let start = std::time::Instant::now();
+                    let mut last = start;
+                    let mut previous = (usize::MAX, "");
+                    let results: cdrive_core::Result<Vec<_>> = (|| {
+                        let user = user.as_ref().map_err(Clone::clone)?;
+                        let volume = target.as_ref().ok_or("请先选择目标磁盘")?;
+                        Ok(transaction::preview_batch_with_policy(user, &candidates, volume, &cancel, &policy, |index, phase, count| {
+                            if previous != (index, phase) || last.elapsed() >= std::time::Duration::from_millis(120) {
+                                previous = (index, phase);
+                                last = std::time::Instant::now();
+                                let current = candidates.get(index).map_or("", |c| c.name.as_str());
+                                sender(Message { generation, payload: Payload::PreviewProgress(format!("第 {} / {} 项 · {current} · {phase} · 已检查 {count} 个条目 · 已耗时 {:.1} 秒", index + 1, candidates.len(), start.elapsed().as_secs_f64())) });
+                            }
+                        }))
+                    })();
+                    Payload::Preview(match results {
+                        Ok(results) => results,
+                        Err(error) => candidates.into_iter().map(|c| (c.source, Err(error.clone()))).collect(),
+                    })
+                });
+            }
+        }
+        self.notify()
+    }
+}
+
+fn phase_label(phase: Option<Phase>) -> &'static str {
+    phase
+        .map(Phase::label)
+        .unwrap_or("数据已准备，尚未执行路径切换")
+}
+fn format_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.1} GiB", bytes as f64 / 1073741824.0)
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.0} MiB", bytes as f64 / 1048576.0)
+    } else if bytes >= 1024 {
+        format!("{:.0} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+fn stage_label(value: &str) -> String {
+    match value {
+        "Prepared" => "预检和基线已保存",
+        "IsolateIntent" | "SourceIsolated" => "正在隔离源目录，原始数据保留在备份",
+        "CopyIntent" | "RestoreCopyIntent" => "正在准备复制，日志已单独保留",
+        "Copied" | "Verified" | "RestoreVerified" => "正在完整核对每个条目的元数据和源变化",
+        "PublishIntent" | "Published" | "RestorePublishIntent" | "RestorePublished" => {
+            "正在切换目录路径，请等待当前步骤完成"
+        }
+        "LedgerIntent" | "RestoreLedgerIntent" => "正在提交迁移账本",
+        "RestoreIsolateIntent" | "RestoreSourceIsolated" => "正在隔离当前目标，准备还原最新数据",
+        "RestoreUnlinkIntent" | "RestoreLinkRemoved" => "核对并切换原位置的联接",
+        _ => value.split('（').next().unwrap_or(value),
+    }
+    .into()
+}
+
+fn missing_label(value: &str) -> &str {
+    if value.is_empty() {
+        "历史记录未提供"
+    } else {
+        value
+    }
+}
+fn backup_label(value: &str) -> &str {
+    match value {
+        "kept" => "已保留",
+        "deleted" => "已清理",
+        "missing" => "记录为缺失，需核对",
+        "" => "历史记录未提供",
+        _ => "未知状态，需核对",
+    }
+}
+fn verify_label(value: &str) -> &str {
+    match value {
+        "full" => "旧脚本四项统计相符，不代表内容哈希一致",
+        "metadata" => "记录为元数据核验完成",
+        "size" => "记录为大小核验完成",
+        "" => "历史记录未提供",
+        _ => "未知状态，需核对",
+    }
+}

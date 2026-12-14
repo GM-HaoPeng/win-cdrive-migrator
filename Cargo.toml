@@ -1,0 +1,15 @@
+[workspace]
+members = ["crates/cdrive-app", "crates/cdrive-core", "crates/cdrive-cli"]
+default-members = ["crates/cdrive-app"]
+exclude = [
+    "oneui-0.1.0-preview.7-windows-modern-x86_64-shared/bindings/rust/oneui",
+    "oneui-0.1.0-preview.7-windows-modern-x86_64-shared/bindings/rust/oneui-sys",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+debug = 1

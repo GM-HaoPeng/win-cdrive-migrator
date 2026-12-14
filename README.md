@@ -8,6 +8,34 @@
 
 ---
 
+## Rust + OneUI 桌面版（dev 分支）
+
+普通 Cargo/IDE 构建已支持本地 SDK 默认配置；首次初始化及运行命令见 [构建说明](docs/building.md)。原 `build-m0.ps1` / `build-m1.ps1` 入口继续可用。
+
+正式应用的 Cargo 包与可执行文件统一为 `win-cdrive-migrator`。IDE 选择共享配置 **Run Win CDrive Migrator**；仓库根执行 `cargo run --locked` 也会启动正式应用。便携 ZIP 命名为 `win-cdrive-migrator-0.1.0-windows-x64.zip`。M0/M1 仅作为开发阶段编号，500 行交互原型另命名为 `cdrive-ui-lab`。新版侧栏、目录列表与浅深色设计见 [界面复核](docs/ui-refresh.md)。
+
+**真实目录迁移与还原已接入**：运行 `powershell -NoProfile -File scripts/build.ps1 -Action Run`；运行包为 `artifacts/win-cdrive-migrator-0.1.0-windows-x64/`。候选目录 checkbox 多选 → 逐项预检 → 确认方案 → 串行迁移，默认保留备份。迁移记录支持本 Rust 版本创建事务的还原；恢复任务需单独核对确认。在记录详情可验收后清理旧备份、移除过时记录；已还原但保留的旧备份也会列出。符合路径与身份规则的历史 BAT 记录也可检查还原方案，从目标当前数据还原，不依赖已删除的旧备份或文本日志。新增垃圾清理页，按类别扫描、勾选、检查范围并确认后删除；支持八类缓存及迁移日志（默认保留最新 5 份）。安全边界见 [历史还原与垃圾清理验收](docs/junk-legacy-validation.md)。两个 BAT 保持原样。范围和异常恢复见 [清理安全契约与验收](docs/cleanup-validation.md)。
+
+参见 [真实目录安全契约与验收](docs/m1-production-validation.md)、[M1b 实验室验收](docs/m1b-lab-validation.md)、[页面设计与操作逻辑](docs/m1a-design.md)。页面按 Apple HIG 的通用原则设计，同时保留 Windows 原生窗口习惯。干净 Windows 10/11 发布环境继续待验。
+
+扫描已增加 Windows 枚举元数据复用、默认最多 2 路并发，以及目录数/条目数/耗时反馈；同夹具热缓存对照约提升 14 倍，实际结果取决于磁盘与缓存。测量方法及边界见 [扫描性能验收](docs/scan-performance.md)。
+
+新增“设置”：保存默认迁移根目录和对应卷身份，启动时自动选择；大户扫描顶部直接选择可用目标磁盘，取消独立选盘页面。新事务默认使用 64 MiB 元数据基线、500000 条目，容量可在安全范围内调整，状态读写与恢复按事务固定容量配套；`.rustup` 等大目录仍须通过完整核验，默认保留备份。详见 [设置、大目录容量与恢复验收](docs/settings-capacity.md)。
+
+“检查迁移方案”已拆分基础预览与执行前完整核验，移除预览时会被丢弃的完整权限清单，批次共用事务检查并显示条目数/耗时。2000 文件热缓存夹具的预览中位耗时约 613 ms → 5.2 ms；完整核验在任何改名、复制之前保留，详见 [预览性能与安全边界](docs/preview-performance.md)。
+
+桌面版交互原型入口为 [`crates/cdrive-app`](./crates/cdrive-app)，使用当前目录内的 OneUI preview.7 SDK。它只生成 500 行中文模拟数据，验证后台投递、增量列表、原生模态确认及安全取消，**不执行真实迁移或垃圾清理**。两个 BAT 仍是原有独立工具。
+
+```powershell
+powershell -NoProfile -File scripts/build-m0.ps1 -Action Run
+# 自动窗口自检（结束后自动关闭）
+powershell -NoProfile -File scripts/build-m0.ps1 -Action Smoke
+```
+
+构建、测试、绿色包和验收边界见 [M0 开发与验证记录](./docs/m0-validation.md)。下文介绍的是 BAT 工具。
+
+---
+
 ## 核心特性
 
 - **零数据撕裂迁移**：先同盘原子改名隔离（零成本验证无进程占用）→ `robocopy` 纯复制 → **目录数 / 文件数 / 字节数 / 链接数**四项一致性校验 → 创建原生 NTFS Junction → 默认保留 C 盘备份，等你打开软件验收正常后再按 **`C`** 释放空间。

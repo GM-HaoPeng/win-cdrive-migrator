@@ -1,0 +1,35 @@
+:root {
+  --window-height: 600px;
+  --sidebar-width: 180px;
+  --workspace-padding: 28px;
+  --heading-size: 26px;
+  --canvas: #f5f5f7;
+  --sidebar: #eceef2;
+  --surface: #ffffff;
+  --ink: #1d1d1f;
+  --muted: #60646c;
+  --accent: #0066cc;
+  --accent-text: #0057b8;
+  --selected: #dceaff;
+  --edge: #d8dce3;
+  --control-edge: #8a9099;
+  --hover: #e7edf5;
+}
+stack { gap: 10px; }
+label { color: var(--ink); font-size: 14px; }
+label.muted { color: var(--muted); font-size: 13px; }
+button { background-color: var(--surface); color: var(--ink); border-width: 1px; border-color: var(--edge); border-radius: 9px; padding: 9px 14px; font-size: 14px; outline-width: 2px; outline-color: var(--accent); }
+button:hover { background-color: var(--hover); }
+button:pressed { background-color: var(--selected); }
+button.primary { background-color: var(--accent); color: #ffffff; border-width: 0px; font-weight: 600; }
+button.secondary { background-color: var(--selected); color: var(--accent-text); border-width: 0px; }
+button.destructive { background-color: #b3261e; color: #ffffff; border-width: 0px; font-weight: 600; }
+button.text-action { background-color: var(--canvas); color: var(--accent-text); border-width: 0px; padding: 6px 9px; font-size: 12px; }
+button.nav { background-color: var(--sidebar); color: var(--ink); border-width: 0px; padding: 10px 8px; font-size: 14px; }
+button.nav:hover { background-color: var(--hover); }
+button.nav-active { background-color: var(--selected); color: var(--accent-text); font-weight: 600; }
+button.target-choice { background-color: var(--canvas); color: var(--accent-text); border-width: 0px; padding: 8px 10px; font-size: 13px; }
+button.target-selected { background-color: var(--selected); font-weight: 600; }
+button:disabled { color: var(--muted); background-color: var(--sidebar); }
+button.nav-active:disabled { background-color: var(--selected); }
+input { color: var(--ink); background-color: var(--surface); border-width: 1px; border-color: var(--edge); border-radius: 10px; font-size: 14px; padding: 12px; }

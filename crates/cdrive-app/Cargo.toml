@@ -1,0 +1,21 @@
+[package]
+name = "win-cdrive-migrator"
+default-run = "win-cdrive-migrator"
+autobins = false
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "win-cdrive-migrator"
+path = "src/bin/cdrive-m1.rs"
+
+[[bin]]
+name = "cdrive-ui-lab"
+path = "src/main.rs"
+
+[dependencies]
+oneui = { path = "../../oneui-0.1.0-preview.7-windows-modern-x86_64-shared/bindings/rust/oneui", features = ["bundled-fonts"] }
+serde_json = "1.0"
+cdrive-core = { path = "../cdrive-core" }

@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "source": "user-supplied-local-sdk",
+  "directory": "oneui-0.1.0-preview.7-windows-modern-x86_64-shared",
+  "buildDirectory": ".tools/oneui-sdk-input",
+  "version": "0.1.0-preview.7",
+  "target": "windows-modern-x86_64",
+  "linkage": "shared",
+  "abiVersion": 47,
+  "manifestSha256": "2ebab370606a3eed582e23024eaf44f739065d093d277e5dd078eba2da2448b0",
+  "sourceCommit": "1bf7bdade923cab1ac3909c11046bb1b3dc3dd74",
+  "note": "Project-local validation record, not a generated oneui-site lock file. prepare-oneui-sdk.ps1 creates a hash-verified build input from the original ZIP; oneui-sys validates that full inventory. The source binding workspace may have an IDE-generated Cargo.lock."
+}

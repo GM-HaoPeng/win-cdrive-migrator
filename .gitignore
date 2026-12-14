@@ -10,3 +10,10 @@ Thumbs.db
 desktop.ini
 .vscode/
 .idea/
+
+# Rust / M0 local build inputs and outputs
+/target/
+/.tools/
+/artifacts/
+/oneui-*-shared/
+/oneui-*-shared.zip

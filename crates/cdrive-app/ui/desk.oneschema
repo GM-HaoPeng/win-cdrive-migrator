@@ -1,0 +1,107 @@
+model Desk {
+    r rows: list<DeskRow>
+    r target_rows: list<DeskRow>
+    r account: utf8
+    r app_version: utf8
+    r scan_nav_class: utf8
+    r settings_nav_class: utf8
+    r settings_page: bool
+    r junk_nav_class: utf8
+    r junk_page: bool
+    r junk_review: bool
+    r can_show_junk_issues: bool
+    r junk_diagnostics: bool
+    command show_junk_issues() when can_show_junk_issues
+    command back_junk_results() when junk_diagnostics
+    r can_review_junk: bool
+    r can_confirm_junk: bool
+    rw junk_ack: bool
+    rw keep_logs: bool
+    command show_junk() when idle
+    command scan_junk() when idle
+    command review_junk() when can_review_junk
+    command confirm_junk() when can_confirm_junk
+    rw settings_baseline: utf8
+    rw settings_entries: utf8
+    rw settings_directory: utf8
+    command show_settings() when idle
+    command save_settings() when idle
+    command reset_settings() when idle
+    command use_current_target() when idle
+    r records_nav_class: utf8
+    r recovery_nav_class: utf8
+    r lab_nav_class: utf8
+    r heading: utf8
+    r summary: utf8
+    r detail: utf8
+    r status: utf8
+    r busy: bool
+    r idle: bool
+    r can_preview: bool
+    r show_list: bool
+    r show_details: bool
+    r scan_page: bool
+    r show_empty: bool
+    r empty_title: utf8
+    r empty_message: utf8
+    r show_loading: bool
+    r target: utf8
+    r selection_summary: utf8
+    command select_all() when idle
+    command clear_selection() when idle
+    r lab_page: bool
+    r lab_review: bool
+    r close_prompt: bool
+    r can_lab_migrate: bool
+    r can_lab_restore: bool
+    r can_lab_recover: bool
+    r confirm_label: utf8
+    r real_review: bool
+    r can_confirm_real: bool
+    r can_restore_real: bool
+    r record_actions: bool
+    r can_remove_record: bool
+    r records_context: bool
+    r cleanup_review: bool
+    r can_confirm_cleanup: bool
+    rw cleanup_ack: bool
+    r cleanup_ack_label: utf8
+    r cleanup_confirm_label: utf8
+    command request_clean_backup() when record_actions
+    command request_remove_record() when can_remove_record
+    command confirm_cleanup() when can_confirm_cleanup
+    r real_confirm_label: utf8
+    command confirm_real() when can_confirm_real
+    command request_restore_real() when can_restore_real
+    command show_recovery() when idle
+    command continue_task()
+    rw lab_path: utf8
+    command scan() when idle
+    command cancel() when busy
+    command show_scan() when idle
+    command show_records() when idle
+    command refresh_targets() when idle
+    command preview() when can_preview
+    command show_lab() when idle
+    command create_lab() when idle
+    command inspect_lab() when idle
+    command request_migrate() when can_lab_migrate
+    command request_restore() when can_lab_restore
+    command request_recover() when can_lab_recover
+    command confirm_lab() when idle
+    command confirm_close()
+}
+model DeskRow key id {
+    r id: utf8
+    r title: utf8
+    r subtitle: utf8
+    r footnote: utf8
+    rw selected: bool
+    r checkable: bool
+    r actionable: bool
+    r badge: utf8
+    r has_badge: bool
+    r action_label: utf8
+    r choice_class: utf8
+    command select()
+}

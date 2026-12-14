@@ -1,0 +1,32 @@
+<template view-model="Prototype">
+    <Page>
+      <Header title="C 盘迁移 · M0 交互验证">
+        <Text text="仅生成模拟数据，不读取用户目录，不执行迁移或清理。" class="muted" />
+      </Header>
+      <Toolbar>
+        <Button variant="primary" @click="start">开始 / 重新扫描</Button>
+        <Button @click="cancel">安全取消</Button>
+        <Button @click="show_modal">模态确认</Button>
+        <Button @click="toggle_theme">切换深浅色</Button>
+      </Toolbar>
+      <Text :text="summary" />
+      <Progress :value="progress" />
+      <VirtualTemplateList grow="1" basis="0" estimated-height="80" overscan="3">
+        <Column v-for="row in rows" :key="row.id" class="scan-row">
+            <Button :text="row.title" @click="row.select" class="row-title" />
+            <Text :text="row.detail" class="muted" />
+            <Text :text="row.badge" class="muted" />
+        </Column>
+      </VirtualTemplateList>
+      <ActionBar>
+        <Status :text="status" />
+        <Text :text="selection" />
+      </ActionBar>
+    </Page>
+
+</template>
+<style scoped>
+Page { padding: 24px; gap: 14px; background-color: var(--canvas); }
+Column.scan-row { padding: 12px; gap: 6px; background-color: var(--surface); border-radius: 6px; }
+Button.row-title { font-size: 16px; font-weight: 600; }
+</style>

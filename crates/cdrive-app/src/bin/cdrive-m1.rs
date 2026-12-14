@@ -1,0 +1,233 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#[path = "../desk.rs"]
+mod desk;
+mod page {
+    #![allow(
+        dead_code,
+        non_snake_case,
+        unused_variables,
+        unused_imports,
+        clippy::all
+    )]
+    include!(concat!(env!("OUT_DIR"), "/desk.rs"));
+}
+use oneui::{
+    view::{View, ViewMount},
+    Window, WindowOptions,
+};
+use std::{cell::RefCell, rc::Rc};
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("启动失败：{e}");
+        std::process::exit(1);
+    }
+}
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    oneui::register_bundled_fonts().map_err(|e| format!("font: {e:?}"))?;
+    let args: Vec<_> = std::env::args().collect();
+    let mut window = Window::new(&WindowOptions {
+        title: "CDrive Migrator · 安全迁移与还原".into(),
+        width: 1000,
+        height: 820,
+        ..WindowOptions::default()
+    })
+    .map_err(|e| format!("window: {e:?}"))?;
+    window.set_minimum_client_size(640.0, 600.0);
+    let dispatcher = window.dispatcher();
+    dispatcher
+        .set_default_font_family(oneui::BUNDLED_UI_FONT_FAMILY)
+        .map_err(|e| format!("font: {e:?}"))?;
+    let mount = Rc::new(ViewMount::new(&window, None)?);
+    let forced_dark = args.iter().any(|arg| arg == "--dark");
+    let dark = Rc::new(std::cell::Cell::new(forced_dark || prefers_dark()));
+    let initial = window.desktop_state().ok_or("window state unavailable")?;
+    let applied_style = Rc::new(RefCell::new(viewport_styles(
+        dark.get(),
+        initial.width,
+        initial.height,
+    )));
+    mount
+        .set_styles(&applied_style.borrow(), false)
+        .map_err(|e| format!("styles: {e}; {:?}", oneui::last_native_error()))?;
+    let appearance_mount = mount.clone();
+    let appearance_dispatcher = dispatcher.clone();
+    let _appearance = window.observe_state(move |state| {
+        if state.width <= 0.0 || state.height <= 0.0 || state.minimized == Some(true) {
+            return;
+        }
+        let next = if forced_dark {
+            true
+        } else if state.active == Some(true) {
+            prefers_dark()
+        } else {
+            dark.get()
+        };
+        let css = viewport_styles(next, state.width, state.height);
+        if *applied_style.borrow() == css {
+            return;
+        }
+        let dark = dark.clone();
+        let mount = appearance_mount.clone();
+        let applied_style = applied_style.clone();
+        let _ = appearance_dispatcher.dispatch_local(move || match mount.set_styles(&css, false) {
+            Ok(()) => {
+                dark.set(next);
+                *applied_style.borrow_mut() = css;
+            }
+            Err(e) => eprintln!("appearance: {e}"),
+        });
+    });
+    let sandbox = args
+        .iter()
+        .position(|s| s == "--sandbox")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+    let vm = Rc::new(RefCell::new(desk::Desk::new(dispatcher.clone(), sandbox)));
+    if let Some(root) = args
+        .iter()
+        .position(|s| s == "--lab")
+        .and_then(|i| args.get(i + 1))
+    {
+        vm.borrow_mut().set_initial_lab(root.clone());
+    }
+    if let Some(source) = args
+        .iter()
+        .position(|s| s == "--scan-candidate")
+        .and_then(|i| args.get(i + 1))
+    {
+        vm.borrow_mut().set_focus_source(source.clone());
+    }
+    let view = View::instantiate(&mount, page::spec(), vm.clone())
+        .map_err(|e| format!("view: {e}; {:?}", oneui::last_native_error()))?;
+    let weak = Rc::downgrade(&vm);
+    let close = dispatcher.clone();
+    let (signal, subscription) = dispatcher
+        .latest_signal(move |message| {
+            if let Some(vm) = weak.upgrade() {
+                if let Err(e) = vm.borrow_mut().apply(message) {
+                    eprintln!("UI: {e}");
+                    let _ = close.close();
+                }
+            }
+        })
+        .map_err(|e| format!("signal: {e:?}"))?;
+    vm.borrow_mut()
+        .set_sender(std::sync::Arc::new(move |message| {
+            let _ = signal.send(message);
+        }));
+    let weak = Rc::downgrade(&vm);
+    let post = dispatcher.clone();
+    vm.borrow_mut().selection = Some(Rc::new(move |id| {
+        let weak = weak.clone();
+        let _ = post.dispatch_local(move || {
+            if let Some(vm) = weak.upgrade() {
+                let _ = vm.borrow_mut().select(&id);
+            }
+        });
+    }));
+    let weak = Rc::downgrade(&vm);
+    let close = dispatcher.clone();
+    window.set_on_close_requested(move |_| {
+        let allowed = weak
+            .upgrade()
+            .is_none_or(|vm| vm.borrow_mut().request_close());
+        if allowed {
+            let _ = close.close();
+        }
+    });
+    if let Some(i) = args.iter().position(|s| s == "--client-size") {
+        let width: f32 = args.get(i + 1).ok_or("missing width")?.parse()?;
+        let height: f32 = args.get(i + 2).ok_or("missing height")?.parse()?;
+        if !width.is_finite() || !height.is_finite() || width < 640.0 || height < 600.0 {
+            return Err("minimum client is 640×600".into());
+        }
+        window.set_client_size(width, height);
+    }
+    window.show();
+    let startup = Rc::downgrade(&vm);
+    dispatcher
+        .dispatch_local(move || {
+            if let Some(vm) = startup.upgrade() {
+                let _ = vm.borrow_mut().refresh_targets();
+            }
+        })
+        .map_err(|e| format!("startup: {e:?}"))?;
+    let exit = window.run();
+    let worker = vm.borrow_mut().shutdown();
+    if let Some(worker) = worker {
+        worker.join().map_err(|_| "worker panic")?;
+    }
+    drop(subscription);
+    drop(view);
+    if exit != 0 {
+        return Err(format!("window exit: {exit}").into());
+    }
+    Ok(())
+}
+
+// preview.7 lays out a declarative root at its natural height. Supply the
+// actual logical client height and compact metrics; never scale physical pixels.
+fn viewport_styles(dark: bool, width: f32, height: f32) -> String {
+    let mut css = styles(dark);
+    let (sidebar, padding, heading) = if width <= 780.0 {
+        (144, 20, 22)
+    } else {
+        (180, 28, 26)
+    };
+    css.push_str(&format!("\n:root {{ --window-height: {height}px; --sidebar-width: {sidebar}px; --workspace-padding: {padding}px; --heading-size: {heading}px; }}"));
+    css
+}
+
+fn styles(dark: bool) -> String {
+    let css = include_str!("../../ui/desk.css");
+    if !dark {
+        return css.into();
+    }
+    css.replace("--canvas: #f5f5f7", "--canvas: #1b1d23")
+        .replace("--sidebar: #eceef2", "--sidebar: #14161b")
+        .replace("--surface: #ffffff", "--surface: #24272f")
+        .replace("--ink: #1d1d1f", "--ink: #f0f2f6")
+        .replace("--muted: #60646c", "--muted: #a6adba")
+        .replace("--accent: #0066cc", "--accent: #286bc2")
+        .replace("--accent-text: #0057b8", "--accent-text: #9ac7ff")
+        .replace("--selected: #dceaff", "--selected: #243b5a")
+        .replace("--edge: #d8dce3", "--edge: #4b5464")
+        .replace("--control-edge: #8a9099", "--control-edge: #7d899c")
+        .replace("--hover: #e7edf5", "--hover: #303744")
+}
+
+fn prefers_dark() -> bool {
+    use std::ffi::c_void;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            key: *mut c_void,
+            subkey: *const u16,
+            value: *const u16,
+            flags: u32,
+            kind: *mut u32,
+            data: *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+    }
+    let key: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let name: Vec<u16> = "AppsUseLightTheme".encode_utf16().chain(Some(0)).collect();
+    let mut value = 1u32;
+    let mut size = 4u32;
+    // Read-only DWORD query from the current user's appearance preference.
+    let result = unsafe {
+        RegGetValueW(
+            (-2147483647isize) as *mut c_void,
+            key.as_ptr(),
+            name.as_ptr(),
+            0x10,
+            std::ptr::null_mut(),
+            (&mut value as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    result == 0 && value == 0
+}

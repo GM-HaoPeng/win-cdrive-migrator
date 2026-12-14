@@ -1,0 +1,26 @@
+model Prototype {
+    r rows: list<ScanRow>
+    r status: utf8
+    r summary: utf8
+    r selection: utf8
+    r progress: f64
+    r busy: bool
+    r idle: bool
+    r modal: bool
+    r modal_title: utf8
+    r modal_text: utf8
+    r can_cancel: bool
+    command start() when idle
+    command cancel() when can_cancel
+    command show_modal()
+    command accept()
+    command dismiss()
+    command toggle_theme()
+}
+model ScanRow key id {
+    r id: utf8
+    r title: utf8
+    r detail: utf8
+    r badge: utf8
+    command select()
+}

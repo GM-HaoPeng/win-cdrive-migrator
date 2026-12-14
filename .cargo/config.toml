@@ -1,0 +1,11 @@
+[env]
+# Cargo resolves this relative to the workspace root (the parent of .cargo).
+# Explicit environment values from build scripts or IDEs keep precedence.
+# Prepare once with scripts/prepare-oneui-sdk.ps1; build-m0/m1 do this automatically.
+# Keep validated SDK input separate from the IDE-indexed bindings workspace.
+ONEUI_SDK_DIR = { value = ".tools/oneui-sdk-input", relative = true }
+ONEUI_SDK_MANIFEST_SHA256 = "2ebab370606a3eed582e23024eaf44f739065d093d277e5dd078eba2da2448b0"
+
+[target.x86_64-pc-windows-msvc]
+# Keep the shared OneUI DLL, but avoid a separate VC runtime dependency in our EXE.
+rustflags = ["-C", "target-feature=+crt-static"]

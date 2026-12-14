@@ -1,0 +1,9 @@
+<template view-model="Prototype">
+    <Dialog :title="modal_title" subtitle="仅测试当前原型的交互" close-visible="true" @close="dismiss">
+      <Column><Text :text="modal_text" wrap="true" /></Column>
+      <Row>
+        <Button @click="dismiss">返回</Button>
+        <Button variant="primary" @click="accept">确认</Button>
+      </Row>
+    </Dialog>
+</template>

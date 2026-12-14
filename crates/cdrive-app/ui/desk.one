@@ -1,0 +1,182 @@
+<template view-model="Desk">
+    <Row class="app-shell" align="stretch">
+      <Column class="sidebar">
+        <Text text="C:" class="drive-mark" />
+        <Text text="CDrive" class="brand" />
+        <Text text="空间管理" class="sidebar-caption" />
+        <Text text="工作区" class="nav-caption" />
+        <Button :class="scan_nav_class" @click="show_scan">大户扫描</Button>
+        <Button :class="records_nav_class" @click="show_records">迁移记录</Button>
+        <Button :class="recovery_nav_class" @click="show_recovery">恢复任务</Button>
+        <Button :class="junk_nav_class" @click="show_junk">垃圾清理</Button>
+        <Button :class="settings_nav_class" @click="show_settings">设置</Button>
+        <Text text="开发工具" class="nav-caption" />
+        <Button :class="lab_nav_class" @click="show_lab">测试实验室</Button>
+        <Column class="sidebar-spacer" grow="1" basis="0" />
+        <Text text="默认保留备份" class="backup-note" />
+        <Text :text="account" max-lines="2" :tooltip="account" class="account" />
+        <Text :text="app_version" class="account" />
+      </Column>
+      <Column class="workspace" grow="1" basis="0">
+        <Text text="C 盘空间管理" class="eyebrow" />
+        <Text :text="heading" class="page-heading" />
+        <Text :text="summary" class="summary" max-lines="3" :tooltip="summary" />
+        <Row class="toolbar" wrap="true">
+          <Button v-if="junk_page" variant="primary" @click="scan_junk">扫描垃圾与日志</Button>
+          <Button v-if="junk_page" class="secondary" @click="review_junk">检查清理范围</Button>
+          <Button v-if="can_show_junk_issues" class="text-action" @click="show_junk_issues">查看扫描详情</Button>
+          <Button v-if="junk_diagnostics" class="secondary" @click="back_junk_results">返回扫描结果</Button>
+          <Button v-if="scan_page" variant="primary" @click="scan">扫描目录</Button>
+          <Button v-if="scan_page" class="secondary" @click="preview">检查迁移方案</Button>
+          <Button v-if="busy" class="secondary" @click="cancel">停止当前任务</Button>
+        </Row>
+        <Checkbox v-if="junk_page" text="迁移日志保留最新 5 份（取消勾选则清理全部已选日志）" v-model="keep_logs" />
+        <Column v-if="junk_review" class="lab-tools">
+          <Checkbox text="我已核对范围，确认删除所列文件（不可撤销）" v-model="junk_ack" />
+          <Row wrap="true">
+            <Button class="destructive" @click="confirm_junk">删除已确认的文件</Button>
+            <Button class="secondary" @click="show_junk">返回垃圾清理</Button>
+          </Row>
+        </Column>
+        <Row v-if="scan_page" class="target-strip" wrap="true">
+          <Text text="目标磁盘" class="muted" />
+          <Button v-for="disk in target_rows" :key="disk.id" :text="disk.title" :class="disk.choice_class" @click="disk.select" />
+          <Button class="text-action" @click="refresh_targets">刷新</Button>
+        </Row>
+        <Text v-if="scan_page" :text="target" max-lines="2" :tooltip="target" class="row-path" />
+        <Scroll v-if="settings_page" grow="1" basis="0" content-height="620" class="settings-scroll">
+          <Column class="settings-form">
+            <Text text="默认迁移位置" class="row-title" />
+            <Text text="启动时自动选择已保存的磁盘。实际目录按类别和名称创建，已有数据不会被覆盖。" class="muted" max-lines="3" />
+            <Text text="目标根目录（留空时每次手动选盘）" />
+            <Input v-model="settings_directory" placeholder="例如 D:\CDriveMigrated" accessible-name="默认迁移目标根目录" :disabled="busy" />
+            <Button class="secondary" @click="use_current_target">填入当前所选位置</Button>
+            <Text text="大目录容量" class="row-title" />
+            <Text text="这是核验清单的容量，不是待迁移文件大小。提高容量仍会完整核对每个文件与权限。" class="muted" max-lines="3" />
+            <Row wrap="true">
+              <Text text="单份基线上限（MiB，4～128）" grow="1" basis="0" />
+              <Input v-model="settings_baseline" accessible-name="单份基线上限 MiB" class="settings-number" :disabled="busy" />
+            </Row>
+            <Row wrap="true">
+              <Text text="条目上限（1000～1000000）" grow="1" basis="0" />
+              <Input v-model="settings_entries" accessible-name="核验条目上限" class="settings-number" :disabled="busy" />
+            </Row>
+            <Text text="推荐 64 MiB、500000 条目。每笔事务固定其容量；状态读写上限自动配套为基线的 4 倍。还原与恢复不受之后更改设置的影响。" class="muted" max-lines="5" />
+            <Text text="容量越高，内存与状态文件占用越大。备份仍默认保留，遇到链接、权限错误或核验差异会停止。" class="muted" max-lines="4" />
+          </Column>
+        </Scroll>
+        <Row v-if="settings_page" wrap="true">
+          <Button variant="primary" @click="save_settings">保存设置</Button>
+          <Button class="secondary" @click="reset_settings">填入推荐值</Button>
+          <Button class="text-action" @click="show_scan">返回扫描</Button>
+        </Row>
+        <Row v-if="real_review" wrap="true">
+          <Button variant="primary" :text="real_confirm_label" @click="confirm_real" />
+          <Button class="secondary" @click="show_scan">返回扫描结果</Button>
+        </Row>
+        <Button v-if="can_restore_real" class="secondary" @click="request_restore_real">检查还原方案</Button>
+        <Row v-if="record_actions" wrap="true">
+          <Button class="secondary" @click="request_clean_backup">检查备份清理</Button>
+          <Button class="secondary" @click="request_remove_record">检查过时记录清理</Button>
+        </Row>
+        <Column v-if="cleanup_review" class="lab-tools">
+          <Checkbox :text="cleanup_ack_label" v-model="cleanup_ack" class="directory-check" />
+          <Button class="destructive" :text="cleanup_confirm_label" @click="confirm_cleanup" />
+        </Column>
+        <Button v-if="records_context" class="text-action" @click="show_records">返回迁移记录</Button>
+        <Row v-if="scan_page" class="selection-bar" wrap="true">
+          <Text :text="selection_summary" grow="1" basis="0" class="selection-count" />
+          <Button class="text-action" @click="select_all">全选</Button>
+          <Button class="text-action" @click="clear_selection">清空</Button>
+        </Row>
+        <Column v-if="lab_page" class="lab-tools">
+          <Row wrap="true">
+            <Button class="secondary" @click="create_lab">新建测试数据</Button>
+            <Button class="secondary" @click="inspect_lab">打开已有实验室</Button>
+          </Row>
+          <Input v-model="lab_path" placeholder="实验室根目录" accessible-name="测试实验室根目录" />
+          <Row wrap="true">
+            <Button class="secondary" @click="request_migrate">迁移测试数据</Button>
+            <Button class="secondary" @click="request_restore">还原测试数据</Button>
+            <Button class="secondary" @click="request_recover">检查并恢复</Button>
+          </Row>
+        </Column>
+        <Row v-if="lab_review" wrap="true">
+          <Button variant="primary" :text="confirm_label" @click="confirm_lab" />
+          <Button class="secondary" @click="show_lab">返回实验室</Button>
+        </Row>
+        <Row v-if="close_prompt" wrap="true">
+          <Button class="secondary" @click="continue_task">继续查看任务</Button>
+          <Button class="secondary" @click="confirm_close">停止任务并关闭</Button>
+        </Row>
+        <Column v-if="show_empty" class="empty-state" grow="1" basis="0">
+          <Text text="扫描  ›  预检  ›  确认" class="empty-kicker" />
+          <Text :text="empty_title" class="empty-title" />
+          <Text :text="empty_message" class="muted" max-lines="4" />
+          <Text v-if="scan_page" text="每次切换路径前，先核对数据与目标位置。" class="empty-tip" max-lines="3" />
+        </Column>
+        <Column v-if="show_loading" class="empty-state" grow="1" basis="0">
+          <Text text="正在读取目录" class="empty-title" />
+          <Text text="正在后台读取，可随时停止。" class="muted" />
+        </Column>
+        <VirtualTemplateList v-if="show_list" grow="1" basis="0" estimated-height="108" overscan="2" class="directory-list">
+          <Row v-for="row in rows" :key="row.id" class="directory-row">
+            <Column grow="1" basis="0" class="row-main">
+              <Checkbox v-if="row.checkable" :text="row.title" v-model="row.selected" class="directory-check" />
+              <Text v-if="row.actionable" :text="row.title" class="row-title" />
+              <Text :text="row.subtitle" max-lines="1" :tooltip="row.subtitle" class="row-path" />
+              <Text :text="row.footnote" max-lines="2" :tooltip="row.footnote" class="row-meta" />
+            </Column>
+            <Column class="row-end">
+              <Text v-if="row.has_badge" :text="row.badge" class="row-size" />
+              <Button v-if="row.actionable" :text="row.action_label" class="secondary" @click="row.select" />
+            </Column>
+          </Row>
+        </VirtualTemplateList>
+        <TextArea v-if="show_details" :text="detail" read-only="true" grow="1" basis="0" class="details" />
+        <Column class="status-area">
+          <Text :text="status" max-lines="3" :tooltip="status" class="status" />
+        </Column>
+      </Column>
+    </Row>
+</template>
+<style scoped>
+Row.app-shell { height: var(--window-height); flex-grow: 1; flex-basis: 0px; padding: 0px; gap: 0px; background-color: var(--canvas); }
+Column.sidebar { height: var(--window-height); width: var(--sidebar-width); flex-shrink: 0; padding: 20px 12px; gap: 6px; background-color: var(--sidebar); }
+Column.workspace { height: var(--window-height); flex-grow: 1; flex-basis: 0px; min-width: 0px; padding: var(--workspace-padding); gap: 12px; }
+Column.sidebar-spacer { flex-grow: 1; flex-basis: 0px; }
+Text.drive-mark { width: 48px; height: 48px; padding: 10px; font-size: 22px; font-weight: 600; color: #ffffff; background-color: var(--accent); border-radius: 14px; }
+Text.brand { font-size: 23px; font-weight: 600; }
+Text.sidebar-caption { color: var(--muted); font-size: 12px; }
+Text.nav-caption { color: var(--muted); font-size: 11px; padding: 4px 8px; }
+Text.backup-note { color: var(--accent-text); font-size: 12px; padding: 10px 8px; background-color: var(--selected); border-radius: 8px; }
+Text.account { color: var(--muted); font-size: 11px; }
+Text.eyebrow { color: var(--muted); font-size: 12px; }
+Text.page-heading { font-size: var(--heading-size); font-weight: 600; }
+Text.summary { color: var(--muted); font-size: 13px; }
+Row.toolbar { gap: 8px; }
+Row.target-strip { gap: 10px; padding: 6px 12px; background-color: var(--surface); border-radius: 10px; }
+Text.target-value { font-weight: 600; }
+Row.selection-bar { gap: 8px; }
+Text.selection-count { color: var(--muted); font-size: 12px; }
+Column.lab-tools { gap: 10px; }
+Column.settings-form { padding: 16px; gap: 16px; background-color: var(--surface); border-radius: 12px; }
+Input.settings-number { width: 120px; }
+Scroll.settings-scroll { flex-grow: 1; flex-basis: 0px; }
+Column.empty-state { flex-grow: 1; flex-basis: 0px; padding: 24px; gap: 16px; background-color: var(--surface); border-radius: 14px; }
+VirtualTemplateList.directory-list { flex-grow: 1; flex-basis: 0px; }
+Text.empty-kicker { color: var(--accent-text); font-size: 12px; font-weight: 600; }
+Text.empty-title { font-size: 20px; font-weight: 600; }
+Text.empty-tip { color: var(--muted); font-size: 12px; }
+Row.directory-row { padding: 16px; gap: 16px; background-color: var(--surface); border-radius: 12px; }
+Column.row-main { min-width: 0px; gap: 6px; }
+Column.row-end { gap: 10px; }
+Text.row-title { font-size: 16px; font-weight: 600; }
+Text.row-size { font-size: 16px; font-weight: 600; }
+Text.row-path { color: var(--muted); font-size: 12px; }
+Text.row-meta { color: var(--muted); font-size: 12px; }
+Checkbox.directory-check { color: var(--ink); border-color: var(--control-edge); outline-color: var(--accent); outline-width: 2px; }
+TextArea.details { color: var(--ink); background-color: var(--surface); border-width: 1px; border-color: var(--edge); border-radius: 12px; padding: 16px; font-size: 14px; }
+Column.status-area { padding: 10px 12px; background-color: var(--sidebar); border-radius: 10px; }
+Text.status { color: var(--muted); font-size: 12px; }
+</style>

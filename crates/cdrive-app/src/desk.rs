@@ -2694,11 +2694,11 @@ impl DeskVm for Desk {
                 if !self.has_locking_processes() {
                     return Ok(());
                 }
-                let pids: Vec<u32> = self.locking_processes.iter().map(|p| p.pid).collect();
+                let processes = self.locking_processes.clone();
                 let targets = self.review_process_targets();
-                self.status = format!("正在结束 {} 个占用进程…", pids.len());
+                self.status = format!("正在结束 {} 个占用进程…", processes.len());
                 return self.start(move |_, _, _| {
-                    let (terminated, failed) = process::terminate_processes(&pids);
+                    let (terminated, failed) = process::terminate_processes(&processes);
                     let remaining = process::detect_for_targets(&targets);
                     Payload::ProcessesKilled(terminated, failed, remaining)
                 });

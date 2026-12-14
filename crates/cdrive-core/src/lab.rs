@@ -364,7 +364,7 @@ impl Lab {
             #[allow(dead_code)]
             parent_id: DirectoryIdentity,
             #[allow(dead_code)]
-            baseline: serde::de::IgnoredAny,
+            baseline: verifier::InventoryCheck,
             #[allow(dead_code)]
             ledger_fingerprint: Option<[u8; 32]>,
             #[serde(default = "crate::settings::Capacity::legacy")]
@@ -410,10 +410,10 @@ impl Lab {
             #[allow(dead_code)]
             stage_id: Option<DirectoryIdentity>,
             #[allow(dead_code)]
-            baseline: serde::de::IgnoredAny,
+            baseline: verifier::InventoryCheck,
             #[serde(default)]
             #[allow(dead_code)]
-            restore_baseline: Option<serde::de::IgnoredAny>,
+            restore_baseline: Option<verifier::InventoryCheck>,
             #[allow(dead_code)]
             ledger_before: Option<[u8; 32]>,
             #[allow(dead_code)]
@@ -434,6 +434,7 @@ impl Lab {
             serde_json::from_slice(&raw).map_err(|e| format!("状态损坏，禁止猜测恢复：{e}"))?;
         let contract = marker.production.as_ref().ok_or("真实事务归属不符")?;
         contract.capacity.validate()?;
+        contract.baseline.validate(&contract.capacity)?;
         if marker.version != 1
             || marker.purpose != "CDriveMigrator-Transaction-v1"
             || marker.sid != native::user_context()?.sid
@@ -468,6 +469,10 @@ impl Lab {
             let bytes = read_bytes_limit(&state_file, contract.capacity.state_bytes())?;
             let state: LightState = serde_json::from_slice(&bytes)
                 .map_err(|e| format!("状态损坏，禁止猜测恢复：{e}"))?;
+            state.baseline.validate(&contract.capacity)?;
+            if let Some(baseline) = &state.restore_baseline {
+                baseline.validate(&contract.capacity)?;
+            }
             if state.version != 1 || state.id != marker.id {
                 return Err("状态版本或操作 ID 不匹配".into());
             }
@@ -526,6 +531,18 @@ impl Lab {
             phase,
             details,
         })
+    }
+    pub(crate) fn completed_state_fingerprint(root: &Path) -> Result<[u8; 32]> {
+        // Cleanup authorization always uses the full contract and state reader.
+        let engine = Self::open_real(root)?;
+        let (state, hash) = engine.state()?;
+        if !matches!(
+            state.phase,
+            Phase::Migrated | Phase::Restored | Phase::RolledBack | Phase::RestoreRolledBack
+        ) {
+            return Err("事务尚未完成，保留历史状态快照".into());
+        }
+        Ok(hash)
     }
     pub(crate) fn open_real(root: &Path) -> Result<Self> {
         path::check_ancestors(&root.to_string_lossy(), false)?;

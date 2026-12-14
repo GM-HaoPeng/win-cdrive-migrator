@@ -29,6 +29,79 @@ pub struct Inventory {
     pub bytes: u64,
     pub links: u64,
 }
+
+/// Validate the full inventory schema without retaining every entry in list views.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InventoryCheck {
+    entries: EntrySizes,
+    directories: u64,
+    files: u64,
+    bytes: u64,
+    links: u64,
+}
+#[derive(Default)]
+struct EntrySizes {
+    count: usize,
+    bytes: usize,
+}
+impl<'de> Deserialize<'de> for EntrySizes {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct EntriesVisitor;
+        impl<'de> serde::de::Visitor<'de> for EntriesVisitor {
+            type Value = EntrySizes;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a list of complete inventory entries")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut sizes = EntrySizes::default();
+                while let Some(entry) = seq.next_element::<Entry>()? {
+                    sizes.push(&entry).map_err(serde::de::Error::custom)?;
+                }
+                Ok(sizes)
+            }
+        }
+        deserializer.deserialize_seq(EntriesVisitor)
+    }
+}
+impl EntrySizes {
+    fn push(&mut self, entry: &Entry) -> Result<()> {
+        self.bytes = self
+            .bytes
+            .checked_add(encoded_size(entry)?)
+            .ok_or("JSON 大小溢出")?;
+        self.count += 1;
+        Ok(())
+    }
+    fn inventory_bytes(&self, empty: &Inventory) -> Result<usize> {
+        encoded_size(empty)?
+            .checked_add(self.bytes)
+            .and_then(|n| n.checked_add(self.count.saturating_sub(1)))
+            .ok_or_else(|| "JSON 大小溢出".into())
+    }
+}
+impl InventoryCheck {
+    pub(crate) fn validate(&self, capacity: &Capacity) -> Result<()> {
+        let empty = Inventory {
+            entries: vec![],
+            directories: self.directories,
+            files: self.files,
+            bytes: self.bytes,
+            links: self.links,
+        };
+        if self.entries.count > capacity.max_entries as usize
+            || self.entries.inventory_bytes(&empty)? > capacity.baseline_bytes()
+        {
+            return Err("状态基线超出事务固定容量，保留现场".into());
+        }
+        Ok(())
+    }
+}
 pub fn inventory(root: &Path, cancel: &AtomicBool) -> Result<Inventory> {
     inventory_with_security(root, cancel, false)
 }
@@ -65,7 +138,7 @@ pub fn inventory_with_capacity(
         bytes: 0,
         links: 0,
     };
-    let mut encoded_entries = 512usize;
+    let mut encoded_entries = EntrySizes::default();
     while let Some(item) = pending.pop() {
         if cancel.load(Ordering::Acquire) {
             return Err("核验已停止，结果不完整".into());
@@ -108,27 +181,26 @@ pub fn inventory_with_capacity(
         } else {
             None
         };
-        let approx_entry = 128usize
-            .saturating_add(relative.len())
-            .saturating_add(sec.as_deref().map_or(0, str::len));
-        result.entries.push(Entry {
+        let entry = Entry {
             relative: relative.clone(),
             directory: metadata.is_dir(),
             bytes,
             modified_100ns: metadata.last_write_time(),
             attributes: attrs & 0x37,
             security: sec,
-        });
-        encoded_entries = encoded_entries.saturating_add(approx_entry);
-        if security && encoded_entries > capacity.baseline_bytes().saturating_add(64 * 1024) {
-            // Re-check exact JSON size only when the fast estimate approaches the cap.
-            if encoded_size(&result)? > capacity.baseline_bytes() {
+        };
+        if security {
+            encoded_entries.push(&entry)?;
+            // Entries alone exceeding the cap is already conclusive. Check the
+            // small inventory envelope once at the end, never re-walk this Vec.
+            if encoded_entries.bytes > capacity.baseline_bytes() {
                 return Err(format!(
                     "完整元数据超过 {} MiB 基线上限；可在设置中调整，原目录保持不动",
                     capacity.baseline_mib
                 ));
             }
         }
+        result.entries.push(entry);
         progress(result.entries.len() as u64);
         if metadata.is_dir() {
             if relative != "." {
@@ -150,6 +222,8 @@ pub fn inventory_with_capacity(
     }
     Ok(result)
 }
+#[cfg(test)]
+thread_local! { static COUNTED_JSON_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 pub(crate) fn encoded_size(value: &impl Serialize) -> Result<usize> {
     struct Counter(usize);
     impl std::io::Write for Counter {
@@ -166,6 +240,8 @@ pub(crate) fn encoded_size(value: &impl Serialize) -> Result<usize> {
     }
     let mut counter = Counter(0);
     serde_json::to_writer(&mut counter, value).map_err(|e| e.to_string())?;
+    #[cfg(test)]
+    COUNTED_JSON_BYTES.with(|total| total.set(total.get().saturating_add(counter.0)));
     Ok(counter.0)
 }
 pub fn compare(expected: &Inventory, actual: &Inventory) -> Result<()> {
@@ -238,6 +314,70 @@ mod security_tests {
             "O:BAG:SYD:P(A;OICI;FA;;;SY)",
         ] {
             assert_ne!(effective_security(original), effective_security(changed));
+        }
+    }
+}
+
+#[cfg(test)]
+mod inventory_regression_tests {
+    use super::*;
+    #[test]
+    fn near_capacity_counting_is_linear_and_preserves_exact_json_limits() {
+        let security = "O:S-1-5-21-1234567890-1234567890-1234567890-1001G:S-1-5-21-1234567890-1234567890-1234567890-1001D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;S-1-5-21-1234567890-1234567890-1234567890-1001)";
+        let mut inventory = Inventory {
+            entries: vec![],
+            directories: 0,
+            files: 13_000,
+            bytes: 13_000,
+            links: 0,
+        };
+        let mut sizes = EntrySizes::default();
+        COUNTED_JSON_BYTES.with(|total| total.set(0));
+        for i in 0..13_000 {
+            let entry = Entry {
+                relative: format!("cache/file{i}.bin"),
+                directory: false,
+                bytes: 1,
+                modified_100ns: 134100000000000000,
+                attributes: 32,
+                security: Some(security.into()),
+            };
+            sizes.push(&entry).unwrap();
+            inventory.entries.push(entry);
+        }
+        let actual = encoded_size(&inventory).unwrap();
+        assert!(actual < Capacity::legacy().baseline_bytes());
+        // One pass per entry plus one final inventory pass; never O(n²).
+        assert!(COUNTED_JSON_BYTES.with(|total| total.get()) <= actual * 2);
+        let mut empty = inventory.clone();
+        empty.entries.clear();
+        assert_eq!(sizes.inventory_bytes(&empty).unwrap(), actual);
+        let check: InventoryCheck =
+            serde_json::from_slice(&serde_json::to_vec(&inventory).unwrap()).unwrap();
+        check.validate(&Capacity::legacy()).unwrap();
+        let mut limited = Capacity::legacy();
+        limited.max_entries = 1000;
+        assert!(check.validate(&limited).is_err());
+        // JSON escaping is included in the count, and an oversized baseline fails.
+        inventory.entries[0].security = Some("\n\"\\中文".repeat(20_000));
+        let check: InventoryCheck =
+            serde_json::from_slice(&serde_json::to_vec(&inventory).unwrap()).unwrap();
+        assert!(check.validate(&Capacity::legacy()).is_err());
+    }
+    #[test]
+    fn streaming_inventory_rejects_corrupt_types_missing_and_unknown_fields() {
+        for raw in [
+            r#""invalid inventory""#,
+            r#"{"entries":[],"directories":0,"files":0,"bytes":0}"#,
+            r#"{"entries":"wrong","directories":0,"files":0,"bytes":0,"links":0}"#,
+            r#"{"entries":[{"relative":"x"}],"directories":0,"files":0,"bytes":0,"links":0}"#,
+            r#"{"entries":[{"relative":"x","directory":false,"bytes":1,"modified_100ns":0,"attributes":0,"extra":1}],"directories":0,"files":1,"bytes":1,"links":0}"#,
+            r#"{"entries":[],"entries":[],"directories":0,"files":0,"bytes":0,"links":0}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<InventoryCheck>(raw).is_err(),
+                "{raw}"
+            );
         }
     }
 }

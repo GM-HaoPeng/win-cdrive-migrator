@@ -37,6 +37,110 @@ fn assert_original(item: &Candidate) {
 }
 
 #[test]
+fn corrupt_or_changed_state_never_authorizes_snapshot_deletion() {
+    let _serial = native::serialize_operation_test();
+    let (user, target, id) = fixture("snapshot-contract");
+    let _user = native::use_test_user(user.clone());
+    let cancel = AtomicBool::new(false);
+    let item = candidate(&user, &format!("Snapshot-{id}"), &cancel);
+    let op = Operation::prepare(&user, &item, &target, &cancel).unwrap();
+    op.migrate(&options(&cancel)).unwrap();
+    let control = op.root().join("control");
+    let state_file = control.join("state.json");
+    let marker_file = op.root().join("transaction.json");
+    let state_bytes = fs::read(&state_file).unwrap();
+    let marker_bytes = fs::read(&marker_file).unwrap();
+    let sentinel = control.join("state-0-0.previous.json");
+    fs::write(&sentinel, b"retained recovery evidence").unwrap();
+    fs::write(control.join("state-keep.json"), b"not a previous snapshot").unwrap();
+    let snapshot = crate::junk::scan_operation_snapshots(&user, op.root()).unwrap();
+    assert_eq!(snapshot.categories.len(), 1);
+    assert!(snapshot.categories[0].count > 0);
+    let plan = crate::junk::plan(&snapshot, &[0], true).unwrap();
+
+    // Valid JSON with invalid inventory structure must not be hidden as completed.
+    for (file, original, key) in [
+        (&state_file, &state_bytes, "baseline"),
+        (&state_file, &state_bytes, "restore_baseline"),
+        (&marker_file, &marker_bytes, "production"),
+    ] {
+        let mut value: serde_json::Value = serde_json::from_slice(original).unwrap();
+        if key == "production" {
+            value["production"]["baseline"] = serde_json::json!({"entries": "invalid"});
+        } else {
+            value[key] = serde_json::json!("invalid inventory");
+        }
+        fs::write(file, serde_json::to_vec(&value).unwrap()).unwrap();
+        let found = discover(&user).unwrap();
+        assert!(found
+            .iter()
+            .any(|p| p.root == op.root().to_string_lossy() && p.summary.is_err()));
+        let rejected = crate::junk::scan_operation_snapshots(&user, op.root()).unwrap();
+        assert!(rejected.categories.is_empty());
+        assert!(!rejected.issues.is_empty());
+        assert!(crate::junk::execute(&user, &plan, &cancel, &|_| {}).is_err());
+        assert!(sentinel.exists());
+        fs::write(file, original).unwrap();
+    }
+
+    // Even a different healthy, completed revision invalidates the scanned plan.
+    let mut value: serde_json::Value = serde_json::from_slice(&state_bytes).unwrap();
+    value["revision"] = serde_json::json!(value["revision"].as_u64().unwrap() + 1);
+    fs::write(&state_file, serde_json::to_vec(&value).unwrap()).unwrap();
+    assert!(crate::junk::execute(&user, &plan, &cancel, &|_| {})
+        .unwrap_err()
+        .contains("事务状态发生变化"));
+    assert!(sentinel.exists());
+    fs::write(&state_file, &state_bytes).unwrap();
+
+    // An interrupted restore has not committed its ledger: the old ledger hash
+    // alone must never authorize deleting its previous state snapshots.
+    let ledger = Path::new(&user.profile).join(".cdrive_migration_manifest.json");
+    let ledger_bytes = fs::read(&ledger).unwrap();
+    let hook = |phase: &str| {
+        if phase == "RestorePublishIntent" {
+            Err("injected restore interruption".into())
+        } else {
+            Ok(())
+        }
+    };
+    assert!(op
+        .restore(&RunOptions {
+            cancel: &cancel,
+            progress: &|_| {},
+            checkpoint: &hook
+        })
+        .is_err());
+    assert_eq!(
+        op.summary().unwrap().phase,
+        Some(Phase::RestorePublishIntent)
+    );
+    assert_eq!(fs::read(&ledger).unwrap(), ledger_bytes);
+    assert!(crate::junk::execute(&user, &plan, &cancel, &|_| {})
+        .unwrap_err()
+        .contains("事务尚未完成"));
+    assert!(sentinel.exists());
+    assert_eq!(
+        op.recover(&options(&cancel)).unwrap().phase,
+        Some(Phase::Restored)
+    );
+    assert_original(&item);
+
+    // A new confirmed snapshot after recovery may delete only previous files.
+    let snapshot = crate::junk::scan_operation_snapshots(&user, op.root()).unwrap();
+    let plan = crate::junk::plan(&snapshot, &[0], true).unwrap();
+    let current_state = fs::read(&state_file).unwrap();
+    let report = crate::junk::execute(&user, &plan, &cancel, &|_| {}).unwrap();
+    assert!(report.contains("跳过 0 个"), "{report}");
+    assert!(!sentinel.exists());
+    assert_eq!(fs::read(&state_file).unwrap(), current_state);
+    assert!(control.join("execution-started.json").exists());
+    assert!(control.join("state-keep.json").exists());
+    assert_eq!(fs::read(&marker_file).unwrap(), marker_bytes);
+    assert_original(&item);
+}
+
+#[test]
 fn migration_errors_and_cancellation_restore_paths_before_returning() {
     let _serial = native::serialize_operation_test();
     let (user, target, id) = fixture("migrate");

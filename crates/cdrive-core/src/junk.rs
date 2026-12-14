@@ -21,6 +21,7 @@ struct File {
 struct Root {
     path: PathBuf,
     id: DirectoryIdentity,
+    operation_state: Option<[u8; 32]>,
 }
 #[derive(Clone, Debug)]
 pub struct Category {
@@ -272,6 +273,24 @@ pub fn scan(user: &UserContext, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> 
     scan_roots(user.profile.clone(), map, cancel, progress)
 }
 type Roots = BTreeMap<usize, (String, String, Vec<(PathBuf, bool)>)>;
+#[cfg(test)]
+pub(crate) fn scan_operation_snapshots(user: &UserContext, operation: &Path) -> Result<Snapshot> {
+    let mut roots = BTreeMap::new();
+    add(
+        &mut roots,
+        9,
+        "已完成事务的历史状态快照",
+        "测试",
+        operation.join("control"),
+        true,
+    );
+    scan_roots(
+        user.profile.clone(),
+        roots,
+        &AtomicBool::new(false),
+        &|_| {},
+    )
+}
 fn scan_roots(
     profile: String,
     map: Roots,
@@ -327,6 +346,24 @@ fn scan_roots_bounded(
             files: vec![],
         };
         'roots: for (root, flat) in roots {
+            let operation_state = if index == 9 {
+                match root
+                    .parent()
+                    .ok_or_else(|| "历史快照缺少所属事务".to_string())
+                    .and_then(crate::lab::Lab::completed_state_fingerprint)
+                {
+                    Ok(hash) => Some(hash),
+                    Err(e) => {
+                        issue(
+                            &mut snapshot.issues,
+                            format!("[保留历史快照] {}：{e}", root.display()),
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
             if !matches!(index, 8 | 9) && protected_path(&protected, &root) {
                 continue;
             }
@@ -356,6 +393,7 @@ fn scan_roots_bounded(
             category.roots.push(Root {
                 path: root.clone(),
                 id,
+                operation_state,
             });
             let mut pending = vec![(root, 0)];
             while let Some((dir, depth)) = pending.pop() {
@@ -512,6 +550,19 @@ pub fn execute(
         != plan.snapshot.ledger_fingerprint
     {
         return Err("扫描后迁移账本发生变化，请重新扫描，未删除文件".into());
+    }
+    // Validate every transaction before deleting any file. Holding the global
+    // mutation lock prevents another instance from starting restore afterwards.
+    for i in &plan.selected {
+        for root in &plan.snapshot.categories[*i].roots {
+            if let Some(expected) = root.operation_state {
+                let operation = root.path.parent().ok_or("历史快照缺少所属事务")?;
+                let actual = crate::lab::Lab::completed_state_fingerprint(operation)?;
+                if actual != expected {
+                    return Err("扫描后事务状态发生变化，保留全部文件，请重新扫描".into());
+                }
+            }
+        }
     }
     let mut deleted = 0u64;
     let mut bytes = 0u64;
@@ -793,7 +844,7 @@ mod tests {
         );
     }
     #[test]
-    fn previous_state_snapshots_only_select_previous_json_and_keep_state_json() {
+    fn unowned_state_snapshots_are_not_eligible_for_cleanup() {
         let _serial = native::serialize_operation_test();
         let user = native::user_context().unwrap();
         let root = std::env::temp_dir().join(format!(
@@ -818,14 +869,8 @@ mod tests {
             true,
         );
         let snapshot = scan_roots(user.profile, roots, &AtomicBool::new(false), &|_| {}).unwrap();
-        assert_eq!(snapshot.categories.len(), 1);
-        assert_eq!(snapshot.categories[0].count, 2);
-        assert!(snapshot.categories[0].files.iter().all(|f| f
-            .path
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .ends_with(".previous.json")));
+        assert!(snapshot.categories.is_empty());
+        assert!(snapshot.issues.iter().any(|s| s.contains("保留历史快照")));
     }
     #[test]
     fn scans_and_deletes_cache_files_beyond_max_path() {

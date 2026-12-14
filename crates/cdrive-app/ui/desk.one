@@ -66,6 +66,11 @@
             </Row>
             <Text text="推荐 64 MiB、500000 条目。每笔事务固定其容量；状态读写上限自动配套为基线的 4 倍。还原与恢复不受之后更改设置的影响。" class="muted" max-lines="5" />
             <Text text="容量越高，内存与状态文件占用越大。备份仍默认保留，遇到链接、权限错误或核验差异会停止。" class="muted" max-lines="4" />
+            <Text text="目录保护与排除规则" class="row-title" />
+            <Text text="内置保护目录与通配符强制生效、不可关闭，防止误迁系统库、云盘、凭证或 AI 工具配置：" class="muted" max-lines="3" />
+            <Text :text="builtin_exclusions" class="muted" max-lines="10" :tooltip="builtin_exclusions" />
+            <Text text="额外排除目录或通配符（逗号分隔，支持 *后缀 或 前缀*，留空不追加）" max-lines="2" />
+            <Input v-model="settings_exclusions" placeholder="例如 MyGames, *Cache, Temp*" accessible-name="额外排除目录或通配符" :disabled="busy" />
             <Checkbox text="显示测试工具（仅本次使用）" v-model="developer_tools" />
             </Column>
           </Column>

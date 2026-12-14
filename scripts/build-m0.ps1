@@ -71,7 +71,7 @@ try {
         if ($Stage -eq 'M1') { $exe = Join-Path $projectRoot 'target\release\win-cdrive-migrator.exe' }
         if ($Action -eq 'Run') { & $exe }
         elseif ($Action -eq 'Smoke') {
-            if ($Stage -eq 'M1') { throw 'Use scripts/test-m1.ps1 for the M1a contract/compatibility checks; GUI is checked separately.' }
+            if ($Stage -eq 'M1') { throw 'Use -Action Test for M1 contract checks; GUI is checked separately.' }
             New-Item -ItemType Directory -Path 'artifacts' -Force | Out-Null
             $process = Start-Process -FilePath $exe -ArgumentList @('--self-test', '--report', 'artifacts/m0-smoke.json') -RedirectStandardError 'artifacts/m0-smoke.stderr.log' -RedirectStandardOutput 'artifacts/m0-smoke.stdout.log' -PassThru -Wait
             if ($process.ExitCode -ne 0) {

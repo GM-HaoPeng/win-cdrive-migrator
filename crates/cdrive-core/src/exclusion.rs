@@ -84,6 +84,15 @@ fn wildcard(pattern: &str, name: &str) -> bool {
         pattern == name
     }
 }
+pub fn builtin_summary() -> String {
+    format!(
+        "内置保护目录（{} 项）：{}\n内置通配符（{} 项）：{}",
+        FOLDERS.len(),
+        FOLDERS.join("、"),
+        PATTERNS.len(),
+        PATTERNS.join("、")
+    )
+}
 pub fn excluded(name: &str, additional: &[String]) -> bool {
     name.eq_ignore_ascii_case(".cdrive-operations")
         || name.to_ascii_lowercase().ends_with(".__restoring_src")

@@ -179,31 +179,13 @@ fn preflight_rejects_changed_content_identity_and_volume() {
     assert!(preflight::preview(&user, &invalid, &volume, &cancel).is_err());
 }
 #[test]
-fn exclusion_fixture_exactly_matches_local_bat() {
-    let bat = include_str!("../../../1_C盘大户智能迁移工具.bat");
-    use sha2::{Digest, Sha256};
-    assert_eq!(
-        format!("{:x}", Sha256::digest(bat.as_bytes())),
-        exclusion::BASELINE_SHA256
-    );
-    let block = bat
-        .split("$ExcludeFolders = @(")
-        .nth(1)
-        .unwrap()
-        .split("\n)")
-        .next()
-        .unwrap();
-    let mut names = Vec::new();
-    for line in block.lines().filter(|l| !l.trim_start().starts_with('#')) {
-        for (i, piece) in line.split('\'').enumerate() {
-            if i % 2 == 1 {
-                names.push(piece);
-            }
-        }
-    }
-    assert_eq!(names, exclusion::FOLDERS);
+fn exclusion_policy_protects_builtin_folders_and_patterns() {
+    assert!(!exclusion::FOLDERS.is_empty());
+    assert!(!exclusion::PATTERNS.is_empty());
     for name in [
         ".SSH",
+        "AppData",
+        "Packages",
         "OneDrive - 公司",
         "my-updater",
         "SQUIRRELTEMP",

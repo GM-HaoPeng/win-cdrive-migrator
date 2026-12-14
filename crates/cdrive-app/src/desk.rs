@@ -1,7 +1,7 @@
 use crate::page::{self, DeskCommand, DeskRowCommand, DeskRowVm, DeskVm};
 use cdrive_core::{
     cleanup::{self, Kind as CleanupKind},
-    junk,
+    exclusion, junk,
     lab::{self, Lab, Phase, RunOptions},
     legacy, manifest,
     native::{
@@ -219,6 +219,8 @@ pub struct Desk {
     settings_baseline: String,
     settings_entries: String,
     settings_directory: String,
+    settings_exclusions: String,
+    builtin_exclusions: String,
     preview_policy: Policy,
     selected: HashSet<String>,
     selection_summary: String,
@@ -306,6 +308,8 @@ impl Desk {
                 .destination
                 .as_ref()
                 .map_or_else(String::new, |d| d.base.clone()),
+            settings_exclusions: preferences.additional_exclusions.join(", "),
+            builtin_exclusions: exclusion::builtin_summary(),
             preferences,
             settings_fp,
             settings_issue,
@@ -413,6 +417,8 @@ impl Desk {
                 page::SETTINGS_BASELINE,
                 page::SETTINGS_ENTRIES,
                 page::SETTINGS_DIRECTORY,
+                page::SETTINGS_EXCLUSIONS,
+                page::BUILTIN_EXCLUSIONS,
                 page::RECORDS_NAV_CLASS,
                 page::RECOVERY_NAV_CLASS,
                 page::LAB_NAV_CLASS,
@@ -671,6 +677,7 @@ impl Desk {
         };
         let focus = self.focus_source.clone();
         let user = self.user.clone();
+        let additional_exclusions = self.preferences.additional_exclusions.clone();
         self.start(move |generation, cancel, sender| {
             if let Some(source) = focus {
                 let started = std::time::Instant::now();
@@ -698,12 +705,18 @@ impl Desk {
                     Err(e) => Payload::Error(e),
                 };
             }
-            let report = scanner::scan(&roots, threshold, &[], &cancel, |progress| {
-                sender(Message {
-                    generation,
-                    payload: Payload::Scan(progress, false),
-                })
-            });
+            let report = scanner::scan(
+                &roots,
+                threshold,
+                &additional_exclusions,
+                &cancel,
+                |progress| {
+                    sender(Message {
+                        generation,
+                        payload: Payload::Scan(progress, false),
+                    })
+                },
+            );
             Payload::Scan(
                 Progress {
                     report,
@@ -908,8 +921,15 @@ impl Desk {
                         .destination
                         .as_ref()
                         .map_or_else(String::new, |d| d.base.clone());
+                    self.settings_exclusions = self.preferences.additional_exclusions.join(", ");
                     self.update_targets()?;
-                    self.status = format!("已保存：单份基线 {} MiB，事务状态 {} MiB，最多 {} 条目。旧事务继续使用其原有容量。", self.preferences.capacity.baseline_mib, self.preferences.capacity.state_bytes()/settings::MIB, self.preferences.capacity.max_entries);
+                    self.status = format!(
+                        "已保存：单份基线 {} MiB，事务状态 {} MiB，最多 {} 条目，额外排除 {} 项。旧事务继续使用其原有容量。",
+                        self.preferences.capacity.baseline_mib,
+                        self.preferences.capacity.state_bytes() / settings::MIB,
+                        self.preferences.capacity.max_entries,
+                        self.preferences.additional_exclusions.len()
+                    );
                 }
                 Err(error) => self.status = format!("设置未保存：{error}"),
             },
@@ -1604,7 +1624,7 @@ impl DeskVm for Desk {
     }
     fn settings_content_height(&self) -> f64 {
         if self.advanced_settings {
-            1100.0
+            1480.0
         } else {
             510.0
         }
@@ -1860,6 +1880,18 @@ impl DeskVm for Desk {
             self.settings_directory = value;
         }
         self.notify()
+    }
+    fn settings_exclusions(&self) -> &str {
+        &self.settings_exclusions
+    }
+    fn set_settings_exclusions(&mut self, value: String, _: &VmContext) -> VmResult {
+        if !self.busy {
+            self.settings_exclusions = value;
+        }
+        self.notify()
+    }
+    fn builtin_exclusions(&self) -> &str {
+        &self.builtin_exclusions
     }
     fn rows(&self) -> &StableList<Row> {
         &self.rows
@@ -2462,6 +2494,7 @@ impl DeskVm for Desk {
                     .destination
                     .as_ref()
                     .map_or_else(String::new, |d| d.base.clone());
+                self.settings_exclusions = self.preferences.additional_exclusions.join(", ");
                 self.status = if self.settings_issue.is_empty() {
                     "点击保存后生效，不会改变已经搬移的文件。".into()
                 } else {
@@ -2488,6 +2521,7 @@ impl DeskVm for Desk {
                 let baseline = self.settings_baseline.clone();
                 let entries = self.settings_entries.clone();
                 let directory = self.settings_directory.trim().to_owned();
+                let exclusions = self.settings_exclusions.clone();
                 let expected = self.settings_fp;
                 return self.start(move |_, _, _| {
                     Payload::SettingsSaved((|| {
@@ -2508,10 +2542,12 @@ impl DeskVm for Desk {
                         } else {
                             Some(settings::validate_target(&directory, None)?)
                         };
+                        let additional_exclusions = settings::parse_exclusions(&exclusions)?;
                         let preferences = Settings {
                             version: 1,
                             capacity,
                             destination,
+                            additional_exclusions,
                         };
                         let file = settings::file(&user);
                         settings::save(&file, &preferences, expected)?;

@@ -87,6 +87,8 @@ pub struct Settings {
     pub version: u32,
     pub capacity: Capacity,
     pub destination: Option<Destination>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_exclusions: Vec<String>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -94,8 +96,45 @@ impl Default for Settings {
             version: 1,
             capacity: Capacity::default(),
             destination: None,
+            additional_exclusions: Vec::new(),
         }
     }
+}
+pub fn parse_exclusions(raw: &str) -> Result<Vec<String>> {
+    let mut items = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for part in raw.split([',', '，', ';', '；', '\n', '\r']) {
+        let item = part.trim();
+        if item.is_empty() {
+            continue;
+        }
+        validate_exclusion(item)?;
+        if seen.insert(item.to_lowercase()) {
+            items.push(item.to_owned());
+        }
+    }
+    if items.len() > 64 {
+        return Err("额外排除规则最多支持 64 项".into());
+    }
+    Ok(items)
+}
+fn validate_exclusion(pattern: &str) -> Result<()> {
+    if pattern.is_empty() || pattern.len() > 128 {
+        return Err(format!("排除规则长度无效：{pattern}"));
+    }
+    if pattern.chars().any(|c| c < ' ' || "<>:\"/\\|?".contains(c)) {
+        return Err(format!("排除规则不能包含路径分隔符或非法字符：{pattern}"));
+    }
+    let stars = pattern.matches('*').count();
+    if stars > 1
+        || (stars == 1
+            && (pattern == "*" || (!pattern.starts_with('*') && !pattern.ends_with('*'))))
+    {
+        return Err(format!(
+            "排除规则仅支持精确名称、*后缀 或 前缀* 通配符：{pattern}"
+        ));
+    }
+    Ok(())
 }
 impl Settings {
     pub fn validate(&self) -> Result<()> {
@@ -103,6 +142,12 @@ impl Settings {
             return Err("设置版本不受支持，原文件保留".into());
         }
         self.capacity.validate()?;
+        if self.additional_exclusions.len() > 64 {
+            return Err("额外排除规则最多支持 64 项".into());
+        }
+        for pattern in &self.additional_exclusions {
+            validate_exclusion(pattern)?;
+        }
         if let Some(d) = &self.destination {
             let base = path::normalize(&d.base)?;
             if base.starts_with("C:\\") || base.len() <= 3 {
@@ -243,5 +288,40 @@ mod tests {
             .any(|e| e.path().extension().is_some_and(|x| x == "bak")
                 && fs::read(e.path()).unwrap() == b"not json"));
         assert!(load(&file).is_ok());
+    }
+    #[test]
+    fn additional_exclusions_validate_deduplicate_and_stay_backward_compatible() {
+        let _serial = native::serialize_operation_test();
+        let parsed = parse_exclusions(" MyGames , *Cache; Temp*，mygames \n ").unwrap();
+        assert_eq!(parsed, vec!["MyGames", "*Cache", "Temp*"]);
+        for bad in ["*", "*mid*", "a\\b", "a/b", "a:b", "a*b*"] {
+            assert!(parse_exclusions(bad).is_err(), "{bad}");
+        }
+        assert!(crate::exclusion::excluded("MyGames", &parsed));
+        assert!(crate::exclusion::excluded("ShaderCache", &parsed));
+        assert!(crate::exclusion::excluded("TempDir", &parsed));
+        assert!(!crate::exclusion::excluded("OtherApp", &parsed));
+
+        let root = std::env::temp_dir().join(format!(
+            "cdrive-settings-excl-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let file = root.join("settings.json");
+        // Legacy settings JSON without additional_exclusions still loads cleanly.
+        fs::write(
+            &file,
+            br#"{"version":1,"capacity":{"baseline_mib":64,"max_entries":500000},"destination":null}"#,
+        )
+        .unwrap();
+        let (mut loaded, fp) = load_snapshot(&file).unwrap();
+        assert!(loaded.additional_exclusions.is_empty());
+        loaded.additional_exclusions = parsed.clone();
+        save(&file, &loaded, fp).unwrap();
+        assert_eq!(load(&file).unwrap().additional_exclusions, parsed);
     }
 }

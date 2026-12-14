@@ -49,6 +49,8 @@ model Desk {
     rw settings_baseline: utf8
     rw settings_entries: utf8
     rw settings_directory: utf8
+    rw settings_exclusions: utf8
+    r builtin_exclusions: utf8
     command show_settings() when idle
     command save_settings() when idle
     command reset_settings() when idle

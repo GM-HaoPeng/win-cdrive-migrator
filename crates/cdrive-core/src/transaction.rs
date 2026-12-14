@@ -91,7 +91,7 @@ impl Contract {
                 || !record.text("RustOperationId").is_empty()
                 || path::key(record.text("SrcPath"))? != path::key(&self.source)?
                 || path::key(record.text("DstPath"))? != path::key(&self.destination)?
-                || !record.text("ExtraAction").is_empty()
+                || record.has_extra_action()
             {
                 return Err("历史事务契约与记录不一致或包含额外配置动作".into());
             }

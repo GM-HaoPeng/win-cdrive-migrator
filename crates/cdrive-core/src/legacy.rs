@@ -27,7 +27,7 @@ fn check(record: &MigrationRecord, capacity: &Capacity, cancel: &AtomicBool) -> 
     if !user.session_matches
         || !record.known_states()
         || !record.text("RustOperationId").is_empty()
-        || !record.text("ExtraAction").is_empty()
+        || record.has_extra_action()
         || exclusion::excluded(record.text("Name"), &[])
     {
         return Err("账户、历史状态或额外配置动作不受支持，未修改目录".into());

@@ -83,6 +83,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|i| args.get(i + 1))
         .cloned();
     let vm = Rc::new(RefCell::new(desk::Desk::new(dispatcher.clone(), sandbox)));
+    if args.iter().any(|arg| arg == "--dev-tools") {
+        vm.borrow_mut().enable_dev_tools();
+    }
     if let Some(root) = args
         .iter()
         .position(|s| s == "--lab")
@@ -169,12 +172,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 // actual logical client height and compact metrics; never scale physical pixels.
 fn viewport_styles(dark: bool, width: f32, height: f32) -> String {
     let mut css = styles(dark);
-    let (sidebar, padding, heading) = if width <= 780.0 {
-        (144, 20, 22)
+    let (sidebar, padding, heading, empty_padding, empty_gap) = if width <= 780.0 {
+        (144, 20, 22, 16, 10)
     } else {
-        (180, 28, 26)
+        (180, 28, 26, 24, 16)
     };
-    css.push_str(&format!("\n:root {{ --window-height: {height}px; --sidebar-width: {sidebar}px; --workspace-padding: {padding}px; --heading-size: {heading}px; }}"));
+    css.push_str(&format!("\n:root {{ --window-height: {height}px; --sidebar-width: {sidebar}px; --workspace-padding: {padding}px; --heading-size: {heading}px; --empty-padding: {empty_padding}px; --empty-gap: {empty_gap}px; }}"));
     css
 }
 

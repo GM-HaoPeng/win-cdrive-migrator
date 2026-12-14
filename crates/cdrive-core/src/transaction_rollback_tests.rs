@@ -1,0 +1,428 @@
+//! Normal errors use automatic rollback; process-death coverage remains in lab_e2e.
+use super::*;
+
+fn fixture(label: &str) -> (UserContext, Volume, String) {
+    let mut user = native::user_context().unwrap();
+    let id = format!(
+        "{}-{}-{}",
+        label,
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let root = std::env::temp_dir().join(format!("cdrive-auto-rollback-{id}"));
+    fs::create_dir(&root).unwrap();
+    user.profile = root.to_string_lossy().into();
+    user.local = root.join("Local").to_string_lossy().into();
+    user.roaming = root.join("Roaming").to_string_lossy().into();
+    fs::create_dir(&user.local).unwrap();
+    fs::create_dir(&user.roaming).unwrap();
+    (user, native::volume("D:\\").unwrap(), id)
+}
+fn options(cancel: &AtomicBool) -> RunOptions<'_> {
+    RunOptions {
+        cancel,
+        progress: &|_| {},
+        checkpoint: &lab::no_checkpoint,
+    }
+}
+fn assert_original(item: &Candidate) {
+    assert_eq!(
+        fs::read(Path::new(&item.source).join("中文.txt")).unwrap(),
+        b"original"
+    );
+    assert!(native::directory_identity(&item.source).is_ok());
+}
+
+#[test]
+fn migration_errors_and_cancellation_restore_paths_before_returning() {
+    let _serial = native::serialize_operation_test();
+    let (user, target, id) = fixture("migrate");
+    let _user = native::use_test_user(user.clone());
+    let cancel = AtomicBool::new(false);
+    for (i, boundary) in ["isolate_action", "copy_started", "Copied", "Verified"]
+        .iter()
+        .enumerate()
+    {
+        let item = candidate(&user, &format!("Auto-{id}-error-{i}"), &cancel);
+        let plan = preview(&user, &item, &target, &cancel).unwrap();
+        let op = Operation::prepare(&user, &item, &target, &cancel).unwrap();
+        let hook = |phase: &str| {
+            if phase == *boundary {
+                Err("injected migration failure".into())
+            } else {
+                Ok(())
+            }
+        };
+        let error = op
+            .migrate(&RunOptions {
+                cancel: &cancel,
+                progress: &|_| {},
+                checkpoint: &hook,
+            })
+            .unwrap_err();
+        assert!(error.contains("已自动安全回滚"), "{boundary}: {error}");
+        assert_eq!(op.summary().unwrap().phase, Some(Phase::RolledBack));
+        assert_original(&item);
+        assert!(!Path::new(&plan.backup).exists());
+        assert!(!Path::new(&plan.destination).exists());
+        if i > 0 {
+            assert!(PathBuf::from(format!(
+                "{}.__incomplete-{}",
+                plan.destination,
+                op.root().file_name().unwrap().to_string_lossy()
+            ))
+            .exists());
+        }
+        assert!(op
+            .summary()
+            .unwrap()
+            .details
+            .contains("injected migration failure"));
+        assert_eq!(
+            op.recover(&options(&cancel)).unwrap().phase,
+            Some(Phase::RolledBack)
+        );
+    }
+    for (i, boundary) in ["SourceIsolated", "copy_started", "Verified"]
+        .iter()
+        .enumerate()
+    {
+        let item = candidate(&user, &format!("Auto-{id}-cancel-{i}"), &cancel);
+        let op = Operation::prepare(&user, &item, &target, &cancel).unwrap();
+        let hook = |phase: &str| {
+            if phase == *boundary {
+                cancel.store(true, Ordering::Release);
+            }
+            Ok(())
+        };
+        let error = op
+            .migrate(&RunOptions {
+                cancel: &cancel,
+                progress: &|_| {},
+                checkpoint: &hook,
+            })
+            .unwrap_err();
+        assert!(error.contains("已自动安全回滚"), "{boundary}: {error}");
+        assert!(cancel.load(Ordering::Acquire));
+        assert_original(&item);
+        assert_eq!(op.summary().unwrap().phase, Some(Phase::RolledBack));
+        cancel.store(false, Ordering::Release);
+    }
+    assert!(
+        manifest::load(&Path::new(&user.profile).join(".cdrive_migration_manifest.json"))
+            .unwrap()
+            .records
+            .is_empty()
+    );
+}
+
+#[test]
+fn restore_errors_and_cancellation_restore_current_mapping_and_allow_retry() {
+    let _serial = native::serialize_operation_test();
+    let (user, target, id) = fixture("restore");
+    let _user = native::use_test_user(user.clone());
+    let cancel = AtomicBool::new(false);
+    for (i, boundary) in [
+        "restore_isolate_action",
+        "restore_copy_started",
+        "unlink_action",
+        "RestoreVerified",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let item = candidate(&user, &format!("Auto-{id}-error-{i}"), &cancel);
+        let plan = preview(&user, &item, &target, &cancel).unwrap();
+        let op = Operation::prepare(&user, &item, &target, &cancel).unwrap();
+        op.migrate(&options(&cancel)).unwrap();
+        fs::write(Path::new(&plan.destination).join("latest.txt"), b"latest").unwrap();
+        let hook = |phase: &str| {
+            if phase == *boundary {
+                Err("injected restore failure".into())
+            } else {
+                Ok(())
+            }
+        };
+        let error = op
+            .restore(&RunOptions {
+                cancel: &cancel,
+                progress: &|_| {},
+                checkpoint: &hook,
+            })
+            .unwrap_err();
+        assert!(error.contains("已自动安全回滚"), "{boundary}: {error}");
+        assert_eq!(op.summary().unwrap().phase, Some(Phase::RestoreRolledBack));
+        assert!(native::junction_target(Path::new(&item.source)).is_ok());
+        assert_eq!(
+            fs::read(Path::new(&item.source).join("latest.txt")).unwrap(),
+            b"latest"
+        );
+        assert!(!PathBuf::from(format!("{}.__restoring_src", plan.destination)).exists());
+        assert!(Path::new(&plan.backup).exists());
+        op.preview_restore(&cancel).unwrap();
+        assert_eq!(
+            op.restore(&options(&cancel)).unwrap().phase,
+            Some(Phase::Restored)
+        );
+        assert_eq!(
+            fs::read(Path::new(&item.source).join("latest.txt")).unwrap(),
+            b"latest"
+        );
+    }
+    for (i, boundary) in [
+        "RestoreSourceIsolated",
+        "restore_copy_started",
+        "RestoreVerified",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let item = candidate(&user, &format!("Auto-{id}-cancel-{i}"), &cancel);
+        let op = Operation::prepare(&user, &item, &target, &cancel).unwrap();
+        op.migrate(&options(&cancel)).unwrap();
+        let hook = |phase: &str| {
+            if phase == *boundary {
+                cancel.store(true, Ordering::Release);
+            }
+            Ok(())
+        };
+        let error = op
+            .restore(&RunOptions {
+                cancel: &cancel,
+                progress: &|_| {},
+                checkpoint: &hook,
+            })
+            .unwrap_err();
+        assert!(error.contains("已自动安全回滚"), "{boundary}: {error}");
+        assert_eq!(op.summary().unwrap().phase, Some(Phase::RestoreRolledBack));
+        assert!(native::junction_target(Path::new(&item.source)).is_ok());
+        assert!(cancel.load(Ordering::Acquire));
+        cancel.store(false, Ordering::Release);
+        op.restore(&options(&cancel)).unwrap();
+    }
+}
+
+#[test]
+fn verification_failure_retains_partial_data_and_conflicts_never_overwrite() {
+    let _serial = native::serialize_operation_test();
+    let (user, target, id) = fixture("conflict");
+    let _user = native::use_test_user(user.clone());
+    let cancel = AtomicBool::new(false);
+    let item = candidate(&user, &format!("Auto-{id}-verify"), &cancel);
+    let plan = preview(&user, &item, &target, &cancel).unwrap();
+    let op = Operation::prepare(&user, &item, &target, &cancel).unwrap();
+    let hook = |phase: &str| {
+        if phase == "Copied" {
+            fs::write(
+                Path::new(&plan.destination).join("中文.txt"),
+                b"changed target content, retain me",
+            )
+            .unwrap();
+        }
+        Ok(())
+    };
+    let error = op
+        .migrate(&RunOptions {
+            cancel: &cancel,
+            progress: &|_| {},
+            checkpoint: &hook,
+        })
+        .unwrap_err();
+    assert!(error.contains("已自动安全回滚"));
+    assert_original(&item);
+    let archive = PathBuf::from(format!(
+        "{}.__incomplete-{}",
+        plan.destination,
+        op.root().file_name().unwrap().to_string_lossy()
+    ));
+    assert_eq!(
+        fs::read(archive.join("中文.txt")).unwrap(),
+        b"changed target content, retain me"
+    );
+
+    let item = candidate(&user, &format!("Auto-{id}-occupied"), &cancel);
+    let op = Operation::prepare(&user, &item, &target, &cancel).unwrap();
+    let hook = |phase: &str| {
+        if phase == "isolate_action" {
+            fs::create_dir(&item.source).unwrap();
+            fs::write(
+                Path::new(&item.source).join("keep.txt"),
+                b"new external data",
+            )
+            .unwrap();
+            return Err("external recreation".into());
+        }
+        Ok(())
+    };
+    let error = op
+        .migrate(&RunOptions {
+            cancel: &cancel,
+            progress: &|_| {},
+            checkpoint: &hook,
+        })
+        .unwrap_err();
+    assert!(error.contains("自动安全回滚未能完成"));
+    assert_eq!(
+        fs::read(Path::new(&item.source).join("keep.txt")).unwrap(),
+        b"new external data"
+    );
+    assert_eq!(
+        fs::read(Path::new(&format!("{}.__migrating_bak", item.source)).join("中文.txt")).unwrap(),
+        b"original"
+    );
+    fs::remove_file(Path::new(&item.source).join("keep.txt")).unwrap();
+    fs::remove_dir(&item.source).unwrap();
+    assert_eq!(
+        op.recover(&options(&cancel)).unwrap().phase,
+        Some(Phase::RolledBack)
+    );
+    assert_original(&item);
+}
+
+#[test]
+fn external_state_edits_block_automatic_recovery_and_published_data_is_preserved() {
+    let _serial = native::serialize_operation_test();
+    let (user, target, id) = fixture("published");
+    let _user = native::use_test_user(user.clone());
+    let cancel = AtomicBool::new(false);
+    let item = candidate(&user, &format!("Auto-{id}-state"), &cancel);
+    let op = Operation::prepare(&user, &item, &target, &cancel).unwrap();
+    let state_file = op.root().join("control/state.json");
+    let hook = |phase: &str| {
+        if phase == "isolate_action" {
+            let mut state: serde_json::Value =
+                serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
+            state["revision"] = (state["revision"].as_u64().unwrap() + 10).into();
+            fs::write(&state_file, serde_json::to_vec(&state).unwrap()).unwrap();
+            return Err("external state edit".into());
+        }
+        Ok(())
+    };
+    let error = op
+        .migrate(&RunOptions {
+            cancel: &cancel,
+            progress: &|_| {},
+            checkpoint: &hook,
+        })
+        .unwrap_err();
+    assert!(error.contains("事务状态已变化"));
+    assert!(!Path::new(&item.source).exists());
+    assert!(Path::new(&format!("{}.__migrating_bak", item.source)).exists());
+    op.recover(&options(&cancel)).unwrap();
+    assert_original(&item);
+
+    let item = candidate(&user, &format!("Auto-{id}-live"), &cancel);
+    let op = Operation::prepare(&user, &item, &target, &cancel).unwrap();
+    let hook = |phase: &str| {
+        if phase == "publish_action" {
+            fs::write(
+                Path::new(&item.source).join("new-after-publish.txt"),
+                b"new current data",
+            )
+            .unwrap();
+            return Err("after publication".into());
+        }
+        Ok(())
+    };
+    let error = op
+        .migrate(&RunOptions {
+            cancel: &cancel,
+            progress: &|_| {},
+            checkpoint: &hook,
+        })
+        .unwrap_err();
+    assert!(error.contains("已进入发布阶段"));
+    assert_eq!(
+        fs::read(Path::new(&item.source).join("new-after-publish.txt")).unwrap(),
+        b"new current data"
+    );
+    assert_eq!(
+        op.recover(&options(&cancel)).unwrap().phase,
+        Some(Phase::Migrated)
+    );
+    let hook = |phase: &str| {
+        if phase == "restore_publish_action" {
+            fs::write(
+                Path::new(&item.source).join("new-after-restore.txt"),
+                b"new restored data",
+            )
+            .unwrap();
+            return Err("after restore publication".into());
+        }
+        Ok(())
+    };
+    let error = op
+        .restore(&RunOptions {
+            cancel: &cancel,
+            progress: &|_| {},
+            checkpoint: &hook,
+        })
+        .unwrap_err();
+    assert!(error.contains("已进入发布阶段"));
+    assert!(native::directory_identity(&item.source).is_ok());
+    assert_eq!(
+        op.recover(&options(&cancel)).unwrap().phase,
+        Some(Phase::Restored)
+    );
+    assert_eq!(
+        fs::read(Path::new(&item.source).join("new-after-restore.txt")).unwrap(),
+        b"new restored data"
+    );
+    assert_eq!(
+        fs::read(Path::new(&item.source).join("new-after-publish.txt")).unwrap(),
+        b"new current data"
+    );
+}
+
+#[test]
+fn cancellation_during_final_path_switch_finishes_boundary_without_old_backup_overwrite() {
+    let _serial = native::serialize_operation_test();
+    let (user, target, id) = fixture("cutover");
+    let _user = native::use_test_user(user.clone());
+    let cancel = AtomicBool::new(false);
+    let item = candidate(&user, &format!("Auto-{id}"), &cancel);
+    let op = Operation::prepare(&user, &item, &target, &cancel).unwrap();
+    let hook = |phase: &str| {
+        if phase == "publish_action" {
+            cancel.store(true, Ordering::Release);
+        }
+        Ok(())
+    };
+    assert_eq!(
+        op.migrate(&RunOptions {
+            cancel: &cancel,
+            progress: &|_| {},
+            checkpoint: &hook
+        })
+        .unwrap()
+        .phase,
+        Some(Phase::Migrated)
+    );
+    assert!(cancel.load(Ordering::Acquire));
+    cancel.store(false, Ordering::Release);
+    fs::write(Path::new(&item.source).join("latest.txt"), b"latest").unwrap();
+    let hook = |phase: &str| {
+        if phase == "RestoreLinkRemoved" {
+            cancel.store(true, Ordering::Release);
+        }
+        Ok(())
+    };
+    assert_eq!(
+        op.restore(&RunOptions {
+            cancel: &cancel,
+            progress: &|_| {},
+            checkpoint: &hook
+        })
+        .unwrap()
+        .phase,
+        Some(Phase::Restored)
+    );
+    assert!(cancel.load(Ordering::Acquire));
+    assert_eq!(
+        fs::read(Path::new(&item.source).join("latest.txt")).unwrap(),
+        b"latest"
+    );
+}

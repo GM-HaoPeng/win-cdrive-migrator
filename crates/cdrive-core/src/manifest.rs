@@ -95,6 +95,10 @@ impl MigrationRecord {
     pub fn value(&self) -> Value {
         Value::Object(self.fields.clone())
     }
+    pub(crate) fn has_extra_action(&self) -> bool {
+        let action = self.text("ExtraAction").trim();
+        !action.is_empty() && !action.eq_ignore_ascii_case("none")
+    }
     pub fn known_states(&self) -> bool {
         matches!(
             self.text("BackupState"),

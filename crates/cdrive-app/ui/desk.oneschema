@@ -1,4 +1,29 @@
 model Desk {
+    r scan_has_results: bool
+    r scan_start: bool
+    r scan_guidance: utf8
+    rw developer_tools: bool
+    r advanced_settings: bool
+    r settings_content_height: f64
+    r advanced_label: utf8
+    command toggle_advanced() when idle
+    r can_go_back: bool
+    r back_label: utf8
+    command back() when can_go_back
+    r record_details: bool
+    r record_name: utf8
+    r record_source: utf8
+    r record_destination: utf8
+    r record_time: utf8
+    r record_backup: utf8
+    r record_guidance: utf8
+    r can_check_backup: bool
+    r record_more: bool
+    r record_more_label: utf8
+    command toggle_record_more() when record_actions
+    r can_toggle_details: bool
+    r technical_label: utf8
+    command toggle_technical() when idle
     r rows: list<DeskRow>
     r target_rows: list<DeskRow>
     r account: utf8

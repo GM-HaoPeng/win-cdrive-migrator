@@ -1,4 +1,6 @@
 use super::*;
+#[path = "transaction_rollback_tests.rs"]
+mod auto_rollback;
 use crate::{
     lab,
     scanner::{self, Candidate, RootKind},
@@ -64,7 +66,7 @@ fn legacy_record_restore_without_backup_or_logs_and_interruption() {
             fs::create_dir(&backup).unwrap();
             fs::write(backup.join("old.txt"), b"old backup").unwrap();
         }
-        let record=manifest::MigrationRecord::from_value(serde_json::json!({"Name":name,"Tag":"用户根目录","SrcPath":source.to_string_lossy(),"DstPath":target.to_string_lossy(),"BakPath":if kept{backup.to_string_lossy().into_owned()}else{String::new()},"BackupState":if kept{"kept"}else{"deleted"},"VerifyState":"full","Files":1,"Bytes":12,"Links":0})).unwrap();
+        let record=manifest::MigrationRecord::from_value(serde_json::json!({"Name":name,"Tag":"用户根目录","SrcPath":source.to_string_lossy(),"DstPath":target.to_string_lossy(),"BakPath":if kept{backup.to_string_lossy().into_owned()}else{String::new()},"BackupState":if kept{"kept"}else{"deleted"},"VerifyState":"full","Files":1,"Bytes":12,"Links":0,"ExtraAction":"none"})).unwrap();
         let ledger = root.join(".cdrive_migration_manifest.json");
         manifest::Store::open(&ledger)
             .unwrap()
@@ -90,6 +92,10 @@ fn legacy_record_restore_without_backup_or_logs_and_interruption() {
         )
         .is_err());
         let op = crate::legacy::prepare(&record, &capacity, &cancel).unwrap();
+        assert_eq!(
+            manifest::load(&ledger).unwrap().records[0].text("ExtraAction"),
+            "none"
+        );
         assert_eq!(manifest::load(&ledger).unwrap().fingerprint, hash);
         assert_eq!(Operation::from_record(&record).unwrap().root(), op.root());
         let interrupted = RunOptions {

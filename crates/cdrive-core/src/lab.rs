@@ -121,6 +121,11 @@ pub struct RunOptions<'a> {
     /// Test-only boundary hook, never sourced from transaction JSON.
     pub checkpoint: &'a dyn Fn(&str) -> Result<()>,
 }
+#[derive(Clone, Copy)]
+enum FailedAction {
+    Migrate,
+    Restore,
+}
 pub fn no_checkpoint(_: &str) -> Result<()> {
     Ok(())
 }
@@ -725,9 +730,98 @@ impl Lab {
         store.commit(&records)?;
         Ok(())
     }
-    fn remember_error(&self, state: &mut State, previous: &mut Option<[u8; 32]>, error: &str) {
+    fn remember_error(
+        &self,
+        state: &mut State,
+        previous: &mut Option<[u8; 32]>,
+        error: &str,
+    ) -> Result<()> {
         state.last_error = Some(error.into());
-        let _ = self.save(state, previous);
+        self.save(state, previous)
+    }
+    fn failure_result(
+        &self,
+        error: &str,
+        expected: Option<[u8; 32]>,
+        action: FailedAction,
+        options: &RunOptions<'_>,
+    ) -> String {
+        let location = format!("状态保留：{}", self.state_file().display());
+        // Re-read the exact last committed state. Never act on an unsaved phase or
+        // accept an external state edit as authority for automatic path changes.
+        let (state,hash)=match self.state(){
+            Ok(value)=>value,
+            Err(e)=>return format!("{error}\n无法核对事务状态，未执行自动回滚：{e}\n请在恢复任务检查并保留现场。\n{location}"),
+        };
+        if Some(hash) != expected {
+            return format!(
+                "{error}\n事务状态已变化，未执行自动回滚；请在恢复任务检查。\n{location}"
+            );
+        }
+        let eligible = match action {
+            FailedAction::Migrate => {
+                !state.may_have_published
+                    && matches!(
+                        state.phase,
+                        Phase::Prepared
+                            | Phase::IsolateIntent
+                            | Phase::SourceIsolated
+                            | Phase::CopyIntent
+                            | Phase::Copied
+                            | Phase::Verified
+                    )
+            }
+            FailedAction::Restore => {
+                !state.restore_may_have_published
+                    && matches!(
+                        state.phase,
+                        Phase::Migrated
+                            | Phase::RestoreRolledBack
+                            | Phase::RestoreIsolateIntent
+                            | Phase::RestoreSourceIsolated
+                            | Phase::RestoreCopyIntent
+                            | Phase::RestoreVerified
+                            | Phase::RestoreUnlinkIntent
+                            | Phase::RestoreLinkRemoved
+                    )
+            }
+        };
+        if !eligible {
+            return format!("{error}\n已进入发布阶段或阶段不适合自动回滚；当前数据与副本保留，不用旧备份覆盖。请在恢复任务按事务状态收尾。\n{location}");
+        }
+        drop(state);
+        (options.progress)("正在自动安全回滚，请等待原路径恢复；未删除副本");
+        // A cancelled copy must not cancel the minimum work that restores its paths.
+        // Recovery does not reuse the failing test checkpoint or retry copying.
+        let rollback_cancel = AtomicBool::new(false);
+        let rollback = RunOptions {
+            cancel: &rollback_cancel,
+            progress: options.progress,
+            checkpoint: &no_checkpoint,
+        };
+        let recovered = self.recover(&rollback).and_then(|summary| {
+            let valid = match action {
+                FailedAction::Migrate => summary.phase == Some(Phase::RolledBack),
+                FailedAction::Restore => matches!(
+                    summary.phase,
+                    Some(Phase::Migrated | Phase::RestoreRolledBack)
+                ),
+            };
+            if valid {
+                Ok(summary)
+            } else {
+                Err("恢复结果阶段与原操作不匹配".into())
+            }
+        });
+        match recovered {
+            Ok(summary)=>{
+                let saved=self.state().and_then(|(mut state,hash)|self.remember_error(&mut state,&mut Some(hash),error));
+                let note=match action {FailedAction::Migrate=>"已自动安全回滚，原目录已恢复；目标半成品保留。",FailedAction::Restore=>"已自动安全回滚，还原前映射与当前目标已恢复；还原暂存保留。"};
+                let diagnostic=saved.err().map(|e|format!("\n回滚已完成，但错误诊断保存失败：{e}")).unwrap_or_default();
+                format!("{error}\n{note}\n{}\n{location}{diagnostic}",summary.details)
+            }
+            Err(e)=>format!("{error}\n自动安全回滚未能完成：{e}\n保留原始备份及所有剩余副本；请在恢复任务检查，不要手动覆盖目录。\n{location}"),
+        }
     }
     pub fn migrate(&self, options: &RunOptions<'_>) -> Result<Summary> {
         let _lock = OperationLock::acquire()?;
@@ -806,11 +900,9 @@ impl Lab {
             self.publish_migration(&mut state, &mut previous, options)
         })();
         if let Err(error) = result {
-            self.remember_error(&mut state, &mut previous, &error);
-            return Err(format!(
-                "{error}\n状态保留：{}",
-                self.state_file().display()
-            ));
+            let _ = self.remember_error(&mut state, &mut previous, &error);
+            drop(state);
+            return Err(self.failure_result(&error, previous, FailedAction::Migrate, options));
         }
         self.summary()
     }
@@ -933,11 +1025,9 @@ impl Lab {
             self.publish_restore(&mut state, &mut previous, options)
         })();
         if let Err(error) = result {
-            self.remember_error(&mut state, &mut previous, &error);
-            return Err(format!(
-                "{error}\n状态保留：{}",
-                self.state_file().display()
-            ));
+            let _ = self.remember_error(&mut state, &mut previous, &error);
+            drop(state);
+            return Err(self.failure_result(&error, previous, FailedAction::Restore, options));
         }
         self.summary()
     }
@@ -1062,7 +1152,7 @@ impl Lab {
         let mut previous = Some(hash);
         let result = self.recover_inner(&mut state, &mut previous, options);
         if let Err(error) = result {
-            self.remember_error(&mut state, &mut previous, &error);
+            let _ = self.remember_error(&mut state, &mut previous, &error);
             return Err(format!("需要人工核对，所有副本已保留：{error}"));
         }
         self.summary()
@@ -1294,11 +1384,17 @@ impl Lab {
                 return Err(e);
             }
         };
-        (options.checkpoint)(if kind == "migrate" {
+        let checkpoint = (options.checkpoint)(if kind == "migrate" {
             "copy_started"
         } else {
             "restore_copy_started"
-        })?;
+        });
+        if let Err(e) = checkpoint {
+            drop(job);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
         let started = Instant::now();
         let status = loop {
             if options.cancel.load(Ordering::Acquire) {

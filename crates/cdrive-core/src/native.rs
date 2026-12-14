@@ -1,4 +1,5 @@
 //! Small audited Win32 boundary. Handles and allocated strings have single owners.
+pub mod media;
 use crate::{path, Result};
 use std::{
     ffi::c_void,

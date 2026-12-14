@@ -35,7 +35,9 @@ fn hashes(root: &Path) -> BTreeMap<String, String> {
     let mut result = BTreeMap::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
-        for child in fs::read_dir(dir).unwrap() {
+        for child in
+            fs::read_dir(&dir).unwrap_or_else(|e| panic!("cannot hash {}: {e}", dir.display()))
+        {
             let child = child.unwrap();
             let metadata = fs::symlink_metadata(child.path()).unwrap();
             assert!(!cdrive_core::path::is_reparse(&metadata));
@@ -244,14 +246,17 @@ fn migration_restore_and_crash_recovery_in_real_test_directories() {
         }
         Ok(())
     };
-    assert!(stopped
+    let stopped_error = stopped
         .migrate(&RunOptions {
             cancel: &stop,
             progress: &|_| {},
-            checkpoint: &stop_hook
+            checkpoint: &stop_hook,
         })
-        .is_err());
-    assert_eq!(hashes(&stopped.backup()), original);
+        .unwrap_err();
+    assert!(stopped_error.contains("已自动安全回滚"));
+    assert_eq!(stopped.summary().unwrap().phase, Some(Phase::RolledBack));
+    assert_eq!(hashes(&stopped.source()), original);
+    assert!(!stopped.backup().exists());
     assert_eq!(
         stopped.recover(&options).unwrap().phase,
         Some(Phase::RolledBack)
@@ -289,6 +294,7 @@ fn migration_restore_and_crash_recovery_in_real_test_directories() {
     assert!(!hard.state_file().exists());
 
     let drift = lab();
+    let before_drift = hashes(&drift.source());
     let hook = |boundary: &str| {
         if boundary == "Copied" {
             fs::write(drift.target().join("说明.txt"), b"different").map_err(|e| e.to_string())?;
@@ -303,8 +309,13 @@ fn migration_restore_and_crash_recovery_in_real_test_directories() {
         })
         .unwrap_err()
         .contains("mismatch"));
-    assert!(!drift.source().exists());
-    assert!(drift.backup().exists());
+    assert_eq!(drift.summary().unwrap().phase, Some(Phase::RolledBack));
+    assert_eq!(hashes(&drift.source()), before_drift);
+    assert!(!drift.backup().exists());
+    assert_eq!(
+        fs::read(drift.target().join("说明.txt")).unwrap(),
+        b"different"
+    );
     assert_eq!(
         drift.recover(&options).unwrap().phase,
         Some(Phase::RolledBack)

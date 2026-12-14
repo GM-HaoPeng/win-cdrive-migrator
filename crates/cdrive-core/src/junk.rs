@@ -246,6 +246,7 @@ pub fn scan(user: &UserContext, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> 
                             crate::lab::Phase::Migrated
                                 | crate::lab::Phase::Restored
                                 | crate::lab::Phase::RolledBack
+                                | crate::lab::Phase::RestoreRolledBack
                         )
                     )
                 }) {
@@ -322,7 +323,10 @@ fn scan_roots_bounded(
             if index != 8 && protected_path(&protected, &root) {
                 continue;
             }
-            if !root.try_exists().unwrap_or(true) {
+            if matches!(
+                fs::symlink_metadata(path::extended(&root)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            ) {
                 continue;
             }
             let id = match path::check_ancestors(&root.to_string_lossy(), false)
@@ -406,7 +410,7 @@ fn scan_roots_bounded(
                         if index != 8 && protected_path(&protected, &p) {
                             return Ok(());
                         }
-                        let m = fs::symlink_metadata(&p)
+                        let m = fs::symlink_metadata(path::extended(&p))
                             .map_err(|e| format!("[读取文件属性失败] {}：{e}", p.display()))?;
                         if path::is_reparse(&m) {
                             issue(
@@ -781,5 +785,40 @@ mod tests {
             plan(&snapshot, &[0], false).unwrap().snapshot.categories[0].count,
             8
         );
+    }
+    #[test]
+    fn scans_and_deletes_cache_files_beyond_max_path() {
+        let _serial = native::serialize_operation_test();
+        let mut user = native::user_context().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cdrive-junk-long-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cache = root.join("cache");
+        let mut deep = cache.clone();
+        for i in 0..8 {
+            deep = deep.join(format!("segment_{i}_012345678901234567890123456789"));
+        }
+        fs::create_dir_all(path::extended(&deep)).unwrap();
+        let long_file = deep.join("deep_cache_payload.tmp");
+        assert!(long_file.to_string_lossy().len() > 260);
+        fs::write(path::extended(&long_file), b"deep-temp").unwrap();
+        user.profile = root.to_string_lossy().into();
+        let _user = native::use_test_user(user.clone());
+        let mut roots = BTreeMap::new();
+        add(&mut roots, 1, "长路径缓存", "测试", cache, false);
+        let cancel = AtomicBool::new(false);
+        let snapshot = scan_roots(user.profile.clone(), roots, &cancel, &|_| {}).unwrap();
+        assert_eq!(snapshot.categories.len(), 1);
+        assert_eq!(snapshot.categories[0].count, 1);
+        assert!(snapshot.issues.is_empty(), "{:?}", snapshot.issues);
+        let p = plan(&snapshot, &[0], true).unwrap();
+        let report = execute(&user, &p, &cancel, &|_| {}).unwrap();
+        assert!(report.contains("已删除 1 个文件"), "{report}");
+        assert!(fs::symlink_metadata(path::extended(&long_file)).is_err());
     }
 }

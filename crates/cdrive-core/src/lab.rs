@@ -333,6 +333,7 @@ impl Lab {
             retained_copies: vec![],
         };
         self.ensure_link(&state)?;
+        state.link_id.as_ref().ok_or("缺少联接身份")?;
         require_directory(
             &self.target(),
             state.target_id.as_ref().ok_or("目标身份缺失")?,
@@ -711,7 +712,7 @@ impl Lab {
                 .snapshot()
                 .records
                 .iter()
-                .any(|r| r.text("SrcPath") == expected.text("SrcPath"))
+                .any(|r| path::key(r.text("SrcPath")).ok() == path::key(expected.text("SrcPath")).ok())
             {
                 return Err("账本记录变化，停止自动修复".into());
             }
@@ -946,7 +947,7 @@ impl Lab {
             if let Some(record) = ledger
                 .records
                 .iter()
-                .find(|r| r.text("SrcPath") == expected.text("SrcPath"))
+                .find(|r| path::key(r.text("SrcPath")).ok() == path::key(expected.text("SrcPath")).ok())
             {
                 crate::cleanup::ensure_not_pending(record)?;
             }
@@ -960,6 +961,7 @@ impl Lab {
             state.ledger_after = ledger.fingerprint;
         }
         self.ensure_link(&state)?;
+        state.link_id.as_ref().ok_or("缺少联接身份")?;
         require_directory(
             &self.target(),
             state.target_id.as_ref().ok_or("缺少目标身份")?,
@@ -1050,6 +1052,7 @@ impl Lab {
             return Err("请先检查并恢复未完成事务".into());
         }
         self.ensure_link(&state)?;
+        state.link_id.as_ref().ok_or("缺少联接身份")?;
         require_directory(
             &self.target(),
             state.target_id.as_ref().ok_or("目标身份缺失")?,
@@ -1254,6 +1257,9 @@ impl Lab {
                     state.link_id = Some(native::create_junction(&self.source(), &self.target())?);
                 }
                 self.ensure_link(state)?;
+                if state.link_id.is_none() {
+                    state.link_id = Some(native::entry_info(&self.source())?.0);
+                }
                 self.phase(state, previous, Phase::LedgerIntent, options)?;
                 self.add_record(state)?;
                 return self.phase(state, previous, Phase::Migrated, options);

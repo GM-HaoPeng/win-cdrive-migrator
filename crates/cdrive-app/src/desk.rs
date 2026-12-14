@@ -237,6 +237,7 @@ pub struct Desk {
     confirm_label: String,
     lab_work: bool,
     close_prompt: bool,
+    close_prompt_saved: Option<(String, String, String)>,
     real_work: bool,
     pending_real: Option<RealAction>,
     preview_candidates: Vec<scanner::Candidate>,
@@ -347,6 +348,7 @@ impl Desk {
             confirm_label: String::new(),
             lab_work: false,
             close_prompt: false,
+            close_prompt_saved: None,
             real_work: false,
             pending_real: None,
             preview_candidates: vec![],
@@ -1199,6 +1201,8 @@ impl Desk {
         if terminal {
             self.busy = false;
             self.cancelling = false;
+            self.close_prompt = false;
+            self.close_prompt_saved = None;
             if matches!(self.page, Page::Details) {
                 self.real_work = false;
             }
@@ -1376,6 +1380,13 @@ impl Desk {
     }
     pub fn request_close(&mut self) -> bool {
         if self.busy && (self.lab_work || self.real_work) {
+            if !self.close_prompt {
+                self.close_prompt_saved = Some((
+                    self.heading.clone(),
+                    self.summary.clone(),
+                    self.detail.clone(),
+                ));
+            }
             self.close_prompt = true;
             self.page = Page::Details;
             self.heading = "停止当前任务并关闭？".into();
@@ -2272,7 +2283,13 @@ impl DeskVm for Desk {
                 } else {
                     Page::Details
                 };
-                self.heading = "当前任务与恢复说明".into();
+                if let Some((heading, summary, detail)) = self.close_prompt_saved.take() {
+                    self.heading = heading;
+                    self.summary = summary;
+                    self.detail = detail;
+                } else {
+                    self.heading = "当前任务与恢复说明".into();
+                }
             }
             DeskCommand::ConfirmReal => {
                 if !self.can_confirm_real() {

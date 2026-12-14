@@ -149,10 +149,12 @@ pub fn prepare(
     let user = native::user_context()?;
     for entry in transaction::discover(&user)? {
         let summary = entry.summary?;
-        if summary
-            .phase
-            .is_some_and(|p| !matches!(p, Phase::Migrated | Phase::Restored | Phase::RolledBack))
-        {
+        if summary.phase.is_some_and(|p| {
+            !matches!(
+                p,
+                Phase::Migrated | Phase::Restored | Phase::RolledBack | Phase::RestoreRolledBack
+            )
+        }) {
             return Err("存在未完成事务，请先处理恢复任务".into());
         }
     }

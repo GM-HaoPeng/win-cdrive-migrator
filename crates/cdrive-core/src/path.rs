@@ -24,7 +24,12 @@ pub fn normalize(value: &str) -> Result<String> {
 }
 
 pub fn valid_leaf(value: &str) -> Result<()> {
-    let stem = value.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let stem = value
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
     if value.is_empty()
         || value.ends_with([' ', '.'])
         || value.chars().any(|c| c < ' ' || "<>:\"/\\|?*".contains(c))
@@ -98,6 +103,7 @@ mod tests {
             "C:\\x\\..\\y",
             "C:\\x:stream",
             "C:\\NUL.txt",
+            "C:\\CON .txt",
             "C:\\name.",
         ] {
             assert!(normalize(p).is_err(), "{p}");

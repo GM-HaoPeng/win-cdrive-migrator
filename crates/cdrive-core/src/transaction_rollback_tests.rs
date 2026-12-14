@@ -426,3 +426,110 @@ fn cancellation_during_final_path_switch_finishes_boundary_without_old_backup_ov
         b"latest"
     );
 }
+
+#[test]
+fn publish_action_failure_recovery_populates_link_id_for_future_restore() {
+    let _serial = native::serialize_operation_test();
+    let (user, target, id) = fixture("publish-link-id");
+    let _user = native::use_test_user(user.clone());
+    let cancel = AtomicBool::new(false);
+    let item = candidate(&user, &format!("PubLink-{id}"), &cancel);
+    let op = Operation::prepare(&user, &item, &target, &cancel).unwrap();
+    let hook = |phase: &str| {
+        if phase == "publish_action" {
+            Err("simulated crash after create_junction before Published".into())
+        } else {
+            Ok(())
+        }
+    };
+    let err = op
+        .migrate(&RunOptions {
+            cancel: &cancel,
+            progress: &|_| {},
+            checkpoint: &hook,
+        })
+        .unwrap_err();
+    assert!(err.contains("已进入发布阶段"), "{err}");
+    assert_eq!(op.summary().unwrap().phase, Some(Phase::PublishIntent));
+    assert_eq!(
+        op.recover(&options(&cancel)).unwrap().phase,
+        Some(Phase::Migrated)
+    );
+    op.preview_restore(&cancel).unwrap();
+    assert_eq!(
+        op.restore(&options(&cancel)).unwrap().phase,
+        Some(Phase::Restored)
+    );
+    assert_original(&item);
+}
+
+#[test]
+fn legacy_prepare_allows_prior_restore_rolled_back_transaction() {
+    let _serial = native::serialize_operation_test();
+    let (user, target, id) = fixture("legacy-after-restore-rb");
+    let _user = native::use_test_user(user.clone());
+    let cancel = AtomicBool::new(false);
+    let item = candidate(&user, &format!("Prior-{id}"), &cancel);
+    let op = Operation::prepare(&user, &item, &target, &cancel).unwrap();
+    assert_eq!(
+        op.migrate(&options(&cancel)).unwrap().phase,
+        Some(Phase::Migrated)
+    );
+    let hook = |phase: &str| {
+        if phase == "restore_isolate_action" {
+            Err("injected restore failure".into())
+        } else {
+            Ok(())
+        }
+    };
+    assert!(op
+        .restore(&RunOptions {
+            cancel: &cancel,
+            progress: &|_| {},
+            checkpoint: &hook,
+        })
+        .is_err());
+    assert_eq!(
+        op.summary().unwrap().phase,
+        Some(Phase::RestoreRolledBack)
+    );
+
+    let legacy_name = format!("LegacyAfterRB-{id}");
+    let legacy_source = Path::new(&user.profile).join(&legacy_name);
+    let legacy_target = destination_base(&target).join("UserRoot").join(&legacy_name);
+    fs::create_dir_all(&legacy_target).unwrap();
+    fs::write(legacy_target.join("data.txt"), b"legacy-data").unwrap();
+    native::create_junction(&legacy_source, &legacy_target).unwrap();
+    let legacy_record = manifest::MigrationRecord::from_value(serde_json::json!({
+        "Name": legacy_name,
+        "Tag": "用户根目录",
+        "SrcPath": legacy_source.to_string_lossy(),
+        "DstPath": legacy_target.to_string_lossy(),
+        "BakPath": "",
+        "BackupState": "deleted",
+        "VerifyState": "full",
+        "Files": 1,
+        "Bytes": 11,
+        "Links": 0,
+        "ExtraAction": "none"
+    }))
+    .unwrap();
+    let ledger = Path::new(&user.profile).join(".cdrive_migration_manifest.json");
+    let mut records = manifest::load(&ledger).unwrap().records;
+    records.push(legacy_record.clone());
+    manifest::Store::open(&ledger)
+        .unwrap()
+        .commit(&records)
+        .unwrap();
+
+    let legacy_op =
+        crate::legacy::prepare(&legacy_record, &Capacity::default(), &cancel).unwrap();
+    assert_eq!(
+        legacy_op.restore(&options(&cancel)).unwrap().phase,
+        Some(Phase::Restored)
+    );
+    assert_eq!(
+        fs::read(legacy_source.join("data.txt")).unwrap(),
+        b"legacy-data"
+    );
+}

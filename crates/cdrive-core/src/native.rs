@@ -23,13 +23,6 @@ struct SystemTimeUtc {
 }
 #[link(name = "kernel32")]
 extern "system" {
-    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
-        value: *const u16,
-        revision: u32,
-        output: *mut Handle,
-        size: *mut u32,
-    ) -> i32;
-    fn SetSecurityDescriptorControl(descriptor: Handle, mask: u16, value: u16) -> i32;
     fn GetSystemTime(value: *mut SystemTimeUtc);
 }
 #[repr(C)]
@@ -123,6 +116,13 @@ pub fn utc_now() -> String {
 }
 #[link(name = "advapi32")]
 extern "system" {
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        value: *const u16,
+        revision: u32,
+        output: *mut Handle,
+        size: *mut u32,
+    ) -> i32;
+    fn SetSecurityDescriptorControl(descriptor: Handle, mask: u16, value: u16) -> i32;
     fn GetFileSecurityW(
         path: *const u16,
         information: u32,

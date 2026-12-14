@@ -88,10 +88,8 @@ pub fn preview_with_policy(
     if !target.fixed || target.filesystem != "NTFS" || target.guid == source_volume.guid {
         return Err("目标必须是不同于源卷的本地固定 NTFS 卷".into());
     }
-    if !target
-        .root
-        .eq_ignore_ascii_case(&format!("{}\\", &target.root[..2]))
-    {
+    let root_bytes = target.root.as_bytes();
+    if root_bytes.len() != 3 || !root_bytes[0].is_ascii_alphabetic() || &root_bytes[1..] != b":\\" {
         return Err("首版目标只支持盘符根目录".into());
     }
     let base = match &policy.target_base {

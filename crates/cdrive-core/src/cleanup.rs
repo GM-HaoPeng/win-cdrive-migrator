@@ -531,17 +531,17 @@ pub fn execute(
     if exists(Path::new(record.text("BakPath")))? || exists(Path::new(&intent.stage))? {
         return Err("备份尚未清理完成，状态保留".into());
     }
-    let mut value = record.value();
-    let fields = value.as_object_mut().ok_or("记录对象无效")?;
-    fields.insert("BakPath".into(), "".into());
-    fields.insert("BackupState".into(), "deleted".into());
-    fields.insert("BackupDeletedAt".into(), native::utc_now().into());
     if let Some(index) = index {
+        let mut value = record.value();
+        let fields = value.as_object_mut().ok_or("记录对象无效")?;
+        fields.insert("BakPath".into(), "".into());
+        fields.insert("BackupState".into(), "deleted".into());
+        fields.insert("BackupDeletedAt".into(), native::utc_now().into());
         records[index] = MigrationRecord::from_value(value)?;
+        store
+            .commit(&records)
+            .map_err(|e| format!("备份已删完，但账本未提交：{e}。请从同一记录重新预检完成记账。"))?;
     }
-    store
-        .commit(&records)
-        .map_err(|e| format!("备份已删完，但账本未提交：{e}。请从同一记录重新预检完成记账。"))?;
     intent.step = Step::Committed;
     save(&intent).map_err(|e| format!("备份与账本已完成，清理日志收尾失败：{e}"))?;
     Ok(if plan.record_present { "旧备份已清理，当前目标数据和 C 盘联接保持不变；账本已标记备份删除，仍可从目标当前数据还原。" } else { "已还原目录的旧备份已清理，当前原位置数据与还原隔离副本保持不变；未重新添加迁移账本记录。" }.into())

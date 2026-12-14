@@ -166,7 +166,7 @@ pub fn directory_stats(
                 continue;
             }
             use std::os::windows::fs::MetadataExt;
-            if metadata.file_attributes() & (0x200 | 0x1000 | 0x4000) != 0 {
+            if metadata.file_attributes() & (0x200 | 0x800 | 0x1000 | 0x4000) != 0 {
                 stats.special += 1;
             }
             if metadata.is_dir() {

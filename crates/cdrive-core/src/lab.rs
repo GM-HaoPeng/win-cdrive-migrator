@@ -114,6 +114,7 @@ pub struct Lab {
     root: PathBuf,
     target_root: PathBuf,
     marker: Marker,
+    marker_bytes: Option<usize>,
 }
 pub struct RunOptions<'a> {
     pub cancel: &'a AtomicBool,
@@ -256,7 +257,7 @@ impl Lab {
             .parent()
             .ok_or("缺少目标父目录")?
             .to_path_buf();
-        contract.validate(&root, &target_root, &id)?;
+        contract.validate(&root, &target_root, &id, None)?;
         path::check_ancestors(&target_root.to_string_lossy(), true)?;
         fs::create_dir_all(&target_root).map_err(|e| e.to_string())?;
         path::check_ancestors(&target_root.to_string_lossy(), false)?;
@@ -285,6 +286,7 @@ impl Lab {
             root,
             target_root,
             marker,
+            marker_bytes: None,
         };
         write_new(
             &operation.owner_file(),
@@ -345,10 +347,13 @@ impl Lab {
     }
     pub(crate) fn open_real(root: &Path) -> Result<Self> {
         path::check_ancestors(&root.to_string_lossy(), false)?;
-        let marker: Marker = read_json_limit(
+        let raw = read_bytes_limit(
             &root.join("transaction.json"),
             crate::settings::MAX_MARKER_BYTES,
         )?;
+        let marker_bytes = raw.len();
+        let marker: Marker =
+            serde_json::from_slice(&raw).map_err(|e| format!("状态损坏，禁止猜测恢复：{e}"))?;
         if marker.version != 1
             || marker.purpose != "CDriveMigrator-Transaction-v1"
             || marker.production.is_none()
@@ -361,6 +366,7 @@ impl Lab {
             root: root.to_path_buf(),
             target_root: PathBuf::from(&marker.target_root),
             marker,
+            marker_bytes: Some(marker_bytes),
         };
         operation.guard()?;
         Ok(operation)
@@ -454,6 +460,7 @@ impl Lab {
             root,
             target_root,
             marker,
+            marker_bytes: None,
         };
         lab.guard()?;
         Ok(lab)
@@ -493,7 +500,12 @@ impl Lab {
     }
     fn guard(&self) -> Result<()> {
         if let Some(contract) = &self.marker.production {
-            contract.validate(&self.root, &self.target_root, &self.marker.id)?;
+            contract.validate(
+                &self.root,
+                &self.target_root,
+                &self.marker.id,
+                self.marker_bytes,
+            )?;
         }
         require_directory(&self.root, &self.marker.root_id)?;
         require_directory(&self.root.join("control"), &self.marker.control_id)?;
@@ -518,7 +530,8 @@ impl Lab {
             serde_json::from_slice(&bytes).map_err(|e| format!("状态损坏，禁止猜测恢复：{e}"))?;
         for inventory in std::iter::once(&state.baseline).chain(state.restore_baseline.iter()) {
             if inventory.entries.len() > self.capacity().max_entries as usize
-                || verifier::encoded_size(inventory)? > self.capacity().baseline_bytes()
+                || (bytes.len() > self.capacity().baseline_bytes()
+                    && verifier::encoded_size(inventory)? > self.capacity().baseline_bytes())
             {
                 return Err("状态基线超出事务固定容量，保留现场".into());
             }

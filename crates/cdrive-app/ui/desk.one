@@ -138,8 +138,8 @@
           <Text v-if="scan_page" text="搬移后先保留原文件；软件运行正常后，再到“搬移记录”清理旧备份释放空间。" class="empty-tip" max-lines="4" />
         </Column>
         <Column v-if="show_loading" class="empty-state" grow="1" basis="0">
-          <Text text="正在读取目录" class="empty-title" />
-          <Text text="正在后台读取，可随时停止。" class="muted" />
+          <Text :text="loading_title" class="empty-title" />
+          <Text :text="loading_message" class="muted" />
         </Column>
         <VirtualTemplateList v-if="show_list" grow="1" basis="0" estimated-height="108" overscan="2" class="directory-list">
           <Row v-for="row in rows" :key="row.id" class="directory-row">

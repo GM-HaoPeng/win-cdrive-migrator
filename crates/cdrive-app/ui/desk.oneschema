@@ -77,6 +77,8 @@ model Desk {
     r empty_title: utf8
     r empty_message: utf8
     r show_loading: bool
+    r loading_title: utf8
+    r loading_message: utf8
     r target: utf8
     r selection_summary: utf8
     command select_all() when idle

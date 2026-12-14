@@ -42,12 +42,17 @@ struct RecordListing {
     retained: Vec<manifest::MigrationRecord>,
     issues: Vec<String>,
 }
-fn load_records(file: &Path, user: Option<UserContext>) -> cdrive_core::Result<RecordListing> {
+fn load_records(
+    file: &Path,
+    user: Option<UserContext>,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(u64),
+) -> cdrive_core::Result<RecordListing> {
     let snapshot = manifest::load(file)?;
     let mut retained = vec![];
     let mut issues = vec![];
     if let Some(user) = user {
-        match transaction::discover(&user) {
+        match transaction::discover_with_progress(&user, cancel, &mut progress) {
             Ok(entries) => {
                 for entry in entries {
                     match entry.summary {
@@ -442,6 +447,8 @@ impl Desk {
                 page::EMPTY_TITLE,
                 page::EMPTY_MESSAGE,
                 page::SHOW_LOADING,
+                page::LOADING_TITLE,
+                page::LOADING_MESSAGE,
                 page::HEADING,
                 page::SUMMARY,
                 page::DETAIL,
@@ -2119,6 +2126,22 @@ impl DeskVm for Desk {
         ) && self.rows.is_empty()
             && self.busy
     }
+    fn loading_title(&self) -> &str {
+        match self.page {
+            Page::Records => "正在读取搬移记录",
+            Page::Recovery => "正在检查中断任务",
+            Page::Junk => "正在扫描可清理文件",
+            _ => "正在读取目录",
+        }
+    }
+    fn loading_message(&self) -> &str {
+        match self.page {
+            Page::Records => "正在核对历史账本与保留备份状态，请稍候…",
+            Page::Recovery => "正在检查未完成事务的状态文件，请稍候…",
+            Page::Junk => "正在后台只读扫描缓存目录，可随时停止。",
+            _ => "正在后台读取，可随时停止。",
+        }
+    }
     fn empty_title(&self) -> &str {
         match self.page {
             Page::Junk => "先看看哪些文件可以清理",
@@ -2716,8 +2739,19 @@ impl DeskVm for Desk {
                 self.summary = "正在读取当前账户的事务状态…".into();
                 self.reset_rows()?;
                 let user = self.user.clone();
-                return self.start(move |_, _, _| {
-                    Payload::Recovery(user.and_then(|u| transaction::discover(&u)))
+                return self.start(move |generation, cancel, sender| {
+                    Payload::Recovery(user.and_then(|u| {
+                        transaction::discover_with_progress(&u, &cancel, |count| {
+                            let frac = (1.0 - 1.0 / (1.0 + count as f64 / 4.0)).clamp(0.1, 0.92);
+                            sender(Message {
+                                generation,
+                                payload: Payload::RealProgress(
+                                    format!("已检查 {count} 条历史事务记录…"),
+                                    frac,
+                                ),
+                            });
+                        })
+                    }))
                 });
             }
             DeskCommand::SelectAll | DeskCommand::ClearSelection => {
@@ -2928,7 +2962,18 @@ impl DeskVm for Desk {
                 } else {
                     None
                 };
-                return self.start(move |_, _, _| Payload::Records(load_records(&file, user)));
+                return self.start(move |generation, cancel, sender| {
+                    Payload::Records(load_records(&file, user, &cancel, |count| {
+                        let frac = (1.0 - 1.0 / (1.0 + count as f64 / 4.0)).clamp(0.1, 0.92);
+                        sender(Message {
+                            generation,
+                            payload: Payload::RealProgress(
+                                format!("已核对 {count} 条关联事务状态…"),
+                                frac,
+                            ),
+                        });
+                    }))
+                });
             }
             DeskCommand::Preview => {
                 if !self.can_preview() {

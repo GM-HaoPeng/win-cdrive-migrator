@@ -50,10 +50,17 @@ pub(crate) fn destination_base(volume: &Volume) -> PathBuf {
     Path::new(&volume.root).join("CDriveMigrated")
 }
 impl Contract {
-    pub(crate) fn validate(&self, root: &Path, target_root: &Path, id: &str) -> Result<()> {
+    pub(crate) fn validate(
+        &self,
+        root: &Path,
+        target_root: &Path,
+        id: &str,
+        marker_bytes: Option<usize>,
+    ) -> Result<()> {
         self.capacity.validate()?;
         if self.baseline.entries.len() > self.capacity.max_entries as usize
-            || verifier::encoded_size(&self.baseline)? > self.capacity.baseline_bytes()
+            || (marker_bytes.is_none_or(|n| n > self.capacity.baseline_bytes())
+                && verifier::encoded_size(&self.baseline)? > self.capacity.baseline_bytes())
         {
             return Err("事务基线超出固定容量".into());
         }
@@ -169,7 +176,7 @@ pub fn directory(user: &UserContext) -> PathBuf {
 pub fn discover(user: &UserContext) -> Result<Vec<Pending>> {
     discover_with_progress(user, &AtomicBool::new(false), |_| {})
 }
-fn discover_with_progress(
+pub fn discover_with_progress(
     user: &UserContext,
     cancel: &AtomicBool,
     mut progress: impl FnMut(u64),

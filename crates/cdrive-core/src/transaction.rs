@@ -200,7 +200,7 @@ pub fn discover_with_progress(
         let root = entry.path();
         result.push(Pending {
             root: root.to_string_lossy().into(),
-            summary: Operation::open(&root).and_then(|op| op.summary()),
+            summary: Lab::summary_real_fast(&root),
         });
         progress(result.len() as u64);
     }

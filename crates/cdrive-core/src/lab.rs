@@ -345,6 +345,188 @@ impl Lab {
         }
         self.save(&mut state, &mut None)
     }
+    pub(crate) fn summary_real_fast(root: &Path) -> Result<Summary> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct LightContract {
+            source: String,
+            destination: String,
+            #[allow(dead_code)]
+            ledger: String,
+            #[allow(dead_code)]
+            name: String,
+            #[allow(dead_code)]
+            bucket: String,
+            #[allow(dead_code)]
+            created_at: String,
+            #[allow(dead_code)]
+            source_id: DirectoryIdentity,
+            #[allow(dead_code)]
+            parent_id: DirectoryIdentity,
+            #[allow(dead_code)]
+            baseline: serde::de::IgnoredAny,
+            #[allow(dead_code)]
+            ledger_fingerprint: Option<[u8; 32]>,
+            #[serde(default = "crate::settings::Capacity::legacy")]
+            capacity: crate::settings::Capacity,
+            #[serde(default)]
+            #[allow(dead_code)]
+            target_base: Option<String>,
+            #[serde(default)]
+            #[allow(dead_code)]
+            legacy_record: Option<serde::de::IgnoredAny>,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct LightMarker {
+            version: u32,
+            purpose: String,
+            id: String,
+            sid: String,
+            root: String,
+            root_id: DirectoryIdentity,
+            control_id: DirectoryIdentity,
+            target_root: String,
+            target_root_id: DirectoryIdentity,
+            source_volume: Volume,
+            target_volume: Volume,
+            #[serde(default)]
+            production: Option<LightContract>,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct LightState {
+            version: u32,
+            id: String,
+            #[allow(dead_code)]
+            revision: u64,
+            phase: Phase,
+            #[allow(dead_code)]
+            original_id: DirectoryIdentity,
+            #[allow(dead_code)]
+            target_id: Option<DirectoryIdentity>,
+            #[allow(dead_code)]
+            link_id: Option<DirectoryIdentity>,
+            #[allow(dead_code)]
+            stage_id: Option<DirectoryIdentity>,
+            #[allow(dead_code)]
+            baseline: serde::de::IgnoredAny,
+            #[serde(default)]
+            #[allow(dead_code)]
+            restore_baseline: Option<serde::de::IgnoredAny>,
+            #[allow(dead_code)]
+            ledger_before: Option<[u8; 32]>,
+            #[allow(dead_code)]
+            ledger_after: Option<[u8; 32]>,
+            may_have_published: bool,
+            restore_may_have_published: bool,
+            last_error: Option<String>,
+            #[serde(default)]
+            retained_copies: Vec<String>,
+        }
+
+        path::check_ancestors(&root.to_string_lossy(), false)?;
+        let raw = read_bytes_limit(
+            &root.join("transaction.json"),
+            crate::settings::MAX_MARKER_BYTES,
+        )?;
+        let marker: LightMarker =
+            serde_json::from_slice(&raw).map_err(|e| format!("状态损坏，禁止猜测恢复：{e}"))?;
+        let contract = marker.production.as_ref().ok_or("真实事务归属不符")?;
+        contract.capacity.validate()?;
+        if marker.version != 1
+            || marker.purpose != "CDriveMigrator-Transaction-v1"
+            || marker.sid != native::user_context()?.sid
+            || path::key(&marker.root)? != path::key(&root.to_string_lossy())?
+        {
+            return Err("真实事务归属不符".into());
+        }
+        let target_root = PathBuf::from(&marker.target_root);
+        require_directory(root, &marker.root_id)?;
+        require_directory(&root.join("control"), &marker.control_id)?;
+        require_directory(&target_root, &marker.target_root_id)?;
+        same_volume(&marker.source_volume, root)?;
+        same_volume(&marker.target_volume, &target_root)?;
+        let owner: TargetOwner =
+            read_json(&target_root.join(format!(".cdrive-owner-{}.json", marker.id)))?;
+        if owner.version != 1
+            || owner.id != marker.id
+            || owner.sid != marker.sid
+            || owner.source_root != marker.root
+            || owner.target_id != marker.target_root_id
+        {
+            return Err("目标实验室归属不匹配".into());
+        }
+
+        let state_file = root.join("control/state.json");
+        let state = if missing(&state_file)? {
+            if !missing(&root.join("control/execution-started.json"))? {
+                return Err("执行标记存在但状态文件缺失，请保留现场人工核对".into());
+            }
+            None
+        } else {
+            let bytes = read_bytes_limit(&state_file, contract.capacity.state_bytes())?;
+            let state: LightState = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("状态损坏，禁止猜测恢复：{e}"))?;
+            if state.version != 1 || state.id != marker.id {
+                return Err("状态版本或操作 ID 不匹配".into());
+            }
+            if state.may_have_published
+                && matches!(
+                    state.phase,
+                    Phase::Prepared
+                        | Phase::IsolateIntent
+                        | Phase::SourceIsolated
+                        | Phase::CopyIntent
+                        | Phase::Copied
+                        | Phase::Verified
+                        | Phase::RolledBack
+                )
+            {
+                return Err("公开标志与阶段冲突，需人工核对".into());
+            }
+            if state.restore_may_have_published
+                && !matches!(
+                    state.phase,
+                    Phase::RestorePublishIntent
+                        | Phase::RestorePublished
+                        | Phase::RestoreLedgerIntent
+                        | Phase::Restored
+                )
+            {
+                return Err("还原公开标志与阶段冲突".into());
+            }
+            Some(state)
+        };
+        let phase = state.as_ref().map(|s| s.phase);
+        let retained = state
+            .as_ref()
+            .map(|s| s.retained_copies.join("\n"))
+            .unwrap_or_default();
+        let source = PathBuf::from(&contract.source);
+        let target = PathBuf::from(&contract.destination);
+        let backup = PathBuf::from(format!("{}.__migrating_bak", source.display()));
+        let stage = PathBuf::from(format!("{}.__restoring_tmp", source.display()));
+        let isolated = PathBuf::from(format!("{}.__restoring_src", target.display()));
+        let details = format!(
+            "真实目录事务 · 原始备份默认保留\n\n原位置\n{}\n\n目标\n{}\n\n原始备份（默认保留）\n{}\n\n还原暂存\n{}\n\n还原隔离源（保留）\n{}\n\n状态文件\n{}\n\n阶段：{}\n最后错误：{}\n\n此事务不删除目录树。已公开数据不会被旧备份覆盖。\n\n保留的中断副本\n{}",
+            source.display(),
+            target.display(),
+            backup.display(),
+            stage.display(),
+            isolated.display(),
+            state_file.display(),
+            phase.map(Phase::label).unwrap_or("仅准备，尚未开始"),
+            state.and_then(|s| s.last_error).unwrap_or_else(|| "无".into()),
+            retained
+        );
+        Ok(Summary {
+            root: marker.root,
+            target_root: marker.target_root,
+            phase,
+            details,
+        })
+    }
     pub(crate) fn open_real(root: &Path) -> Result<Self> {
         path::check_ancestors(&root.to_string_lossy(), false)?;
         let raw = read_bytes_limit(

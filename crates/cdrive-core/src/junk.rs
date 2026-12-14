@@ -238,27 +238,34 @@ pub fn scan(user: &UserContext, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> 
     if let Ok(entries) = fs::read_dir(path::extended(&operations)) {
         for entry in entries.flatten() {
             let operation_root = operations.join(entry.file_name());
-            if let Ok(op) = crate::transaction::Operation::open(&operation_root) {
-                if op.summary().is_ok_and(|s| {
-                    matches!(
-                        s.phase,
-                        Some(
-                            crate::lab::Phase::Migrated
-                                | crate::lab::Phase::Restored
-                                | crate::lab::Phase::RolledBack
-                                | crate::lab::Phase::RestoreRolledBack
-                        )
+            if crate::lab::Lab::summary_real_fast(&operation_root).is_ok_and(|s| {
+                matches!(
+                    s.phase,
+                    Some(
+                        crate::lab::Phase::Migrated
+                            | crate::lab::Phase::Restored
+                            | crate::lab::Phase::RolledBack
+                            | crate::lab::Phase::RestoreRolledBack
                     )
-                }) {
-                    add(
-                        &mut map,
-                        8,
-                        "迁移与还原日志",
-                        "仅 *.log；不删除账本和恢复状态",
-                        operation_root.join("control"),
-                        true,
-                    );
-                }
+                )
+            }) {
+                let control = operation_root.join("control");
+                add(
+                    &mut map,
+                    8,
+                    "迁移与还原日志",
+                    "仅 *.log；不删除账本和恢复状态",
+                    control.clone(),
+                    true,
+                );
+                add(
+                    &mut map,
+                    9,
+                    "已完成事务的历史状态快照",
+                    "仅已完成/已回滚事务的 state-*.previous.json 过程备份；不动 state.json 和账本",
+                    control,
+                    true,
+                );
             }
         }
     }
@@ -320,7 +327,7 @@ fn scan_roots_bounded(
             files: vec![],
         };
         'roots: for (root, flat) in roots {
-            if index != 8 && protected_path(&protected, &root) {
+            if !matches!(index, 8 | 9) && protected_path(&protected, &root) {
                 continue;
             }
             if matches!(
@@ -400,7 +407,7 @@ fn scan_roots_bounded(
                             entry.map_err(|e| format!("[读取条目失败] {}：{e}", dir.display()))?;
                         let p = dir.join(entry.file_name());
                         chars += p.as_os_str().len();
-                        if index != 8 && protected_path(&protected, &p) {
+                        if !matches!(index, 8 | 9) && protected_path(&protected, &p) {
                             return Ok(());
                         }
                         // Windows DirEntry caches WIN32_FIND_DATAW without following reparse points.
@@ -427,7 +434,10 @@ fn scan_roots_bounded(
                                 && ((index == 7
                                     && !(filename.starts_with("thumbcache_")
                                         && filename.ends_with(".db")))
-                                    || (index == 8 && !filename.ends_with(".log"))))
+                                    || (index == 8 && !filename.ends_with(".log"))
+                                    || (index == 9
+                                        && !(filename.starts_with("state-")
+                                            && filename.ends_with(".previous.json")))))
                         {
                             return Ok(());
                         }
@@ -781,6 +791,41 @@ mod tests {
             plan(&snapshot, &[0], false).unwrap().snapshot.categories[0].count,
             8
         );
+    }
+    #[test]
+    fn previous_state_snapshots_only_select_previous_json_and_keep_state_json() {
+        let _serial = native::serialize_operation_test();
+        let user = native::user_context().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cdrive-prev-snap-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("state-1-100.previous.json"), b"old1").unwrap();
+        fs::write(root.join("state-1-200.previous.json"), b"old2").unwrap();
+        fs::write(root.join("state.json"), b"live").unwrap();
+        fs::write(root.join("execution-started.json"), b"marker").unwrap();
+        let mut roots = BTreeMap::new();
+        add(
+            &mut roots,
+            9,
+            "已完成事务的历史状态快照",
+            "快照",
+            root,
+            true,
+        );
+        let snapshot = scan_roots(user.profile, roots, &AtomicBool::new(false), &|_| {}).unwrap();
+        assert_eq!(snapshot.categories.len(), 1);
+        assert_eq!(snapshot.categories[0].count, 2);
+        assert!(snapshot.categories[0].files.iter().all(|f| f
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(".previous.json")));
     }
     #[test]
     fn scans_and_deletes_cache_files_beyond_max_path() {

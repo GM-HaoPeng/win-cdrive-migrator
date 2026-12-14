@@ -12,6 +12,7 @@ fn main() {
         "ui/app.oneschema",
         "ui/theme.css",
         "assets/app.manifest",
+        "assets/app.ico",
         "ui/desk.one",
         "ui/desk.oneschema",
         "ui/desk.css",
@@ -69,6 +70,16 @@ fn main() {
             std::fs::write(destination, &bytes).expect("copy OneUI runtime");
         }
     }
+    let icon_res = out.join("app-icon.res");
+    write_icon_res(&root.join("assets/app.ico"), &icon_res);
+    println!(
+        "cargo:rustc-link-arg-bin=win-cdrive-migrator={}",
+        icon_res.display()
+    );
+    println!(
+        "cargo:rustc-link-arg-bin=cdrive-ui-lab={}",
+        icon_res.display()
+    );
     println!("cargo:rustc-link-arg-bin=cdrive-ui-lab=/MANIFEST:EMBED");
     println!("cargo:rustc-link-arg-bin=win-cdrive-migrator=/MANIFEST:EMBED");
     println!(
@@ -79,4 +90,56 @@ fn main() {
         "cargo:rustc-link-arg-bin=cdrive-ui-lab=/MANIFESTINPUT:{}",
         root.join("assets/app.manifest").display()
     );
+}
+
+fn write_icon_res(ico_path: &std::path::Path, res_path: &std::path::Path) {
+    let ico = std::fs::read(ico_path).expect("read app.ico");
+    assert!(ico.len() >= 6, "invalid ico header");
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    assert!(
+        count > 0 && ico.len() >= 6 + count * 16,
+        "invalid ico directory"
+    );
+
+    let mut res = Vec::new();
+    // Standard 32-byte Win32 .res empty header.
+    res.extend_from_slice(&0u32.to_le_bytes()); // DataSize = 0
+    res.extend_from_slice(&32u32.to_le_bytes()); // HeaderSize = 32
+    res.extend_from_slice(&[0xFF, 0xFF, 0x00, 0x00]); // Type = 0
+    res.extend_from_slice(&[0xFF, 0xFF, 0x00, 0x00]); // Name = 0
+    res.extend_from_slice(&[0u8; 16]); // DataVersion, MemoryFlags, LanguageId, Version, Characteristics
+
+    let mut group = Vec::with_capacity(6 + count * 14);
+    group.extend_from_slice(&ico[0..6]);
+
+    for i in 0..count {
+        let entry = &ico[6 + i * 16..6 + (i + 1) * 16];
+        let size = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
+        let offset = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
+        let image = &ico[offset..offset + size];
+        let id = (i + 1) as u16;
+        push_res_entry(&mut res, 3, id, image); // RT_ICON = 3
+        group.extend_from_slice(&entry[0..12]);
+        group.extend_from_slice(&id.to_le_bytes());
+    }
+    push_res_entry(&mut res, 14, 1, &group); // RT_GROUP_ICON = 14, ID = 1
+    std::fs::write(res_path, res).expect("write app-icon.res");
+}
+
+fn push_res_entry(out: &mut Vec<u8>, res_type: u16, res_id: u16, data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes()); // DataSize
+    out.extend_from_slice(&32u32.to_le_bytes()); // HeaderSize = 32
+    out.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    out.extend_from_slice(&res_type.to_le_bytes());
+    out.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    out.extend_from_slice(&res_id.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // DataVersion
+    out.extend_from_slice(&0x1030u16.to_le_bytes()); // MemoryFlags (MOVEABLE | PURE | DISCARDABLE)
+    out.extend_from_slice(&0x0409u16.to_le_bytes()); // LanguageId (en-US)
+    out.extend_from_slice(&0u32.to_le_bytes()); // Version
+    out.extend_from_slice(&0u32.to_le_bytes()); // Characteristics
+    out.extend_from_slice(data);
+    while !out.len().is_multiple_of(4) {
+        out.push(0);
+    }
 }

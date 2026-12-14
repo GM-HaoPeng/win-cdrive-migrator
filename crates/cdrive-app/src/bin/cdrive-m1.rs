@@ -147,6 +147,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         window.set_client_size(width, height);
     }
     window.show();
+    apply_embedded_window_icon();
     let startup = Rc::downgrade(&vm);
     dispatcher
         .dispatch_local(move || {
@@ -233,4 +234,78 @@ fn prefers_dark() -> bool {
         )
     };
     result == 0 && value == 0
+}
+
+fn apply_embedded_window_icon() {
+    use std::ffi::c_void;
+    type Handle = *mut c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> Handle;
+        fn GetCurrentProcessId() -> u32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn LoadImageW(
+            instance: Handle,
+            name: usize,
+            kind: u32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> Handle;
+        fn GetSystemMetrics(index: i32) -> i32;
+        fn EnumWindows(
+            callback: unsafe extern "system" fn(Handle, isize) -> i32,
+            lparam: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(hwnd: Handle, pid: *mut u32) -> u32;
+        fn SendMessageW(hwnd: Handle, msg: u32, wparam: usize, lparam: isize) -> isize;
+    }
+    struct Icons {
+        pid: u32,
+        small: Handle,
+        big: Handle,
+    }
+    unsafe extern "system" fn set_icon(hwnd: Handle, lparam: isize) -> i32 {
+        let icons = &*(lparam as *const Icons);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == icons.pid {
+            if !icons.small.is_null() {
+                SendMessageW(hwnd, 0x0080, 0, icons.small as isize);
+            }
+            if !icons.big.is_null() {
+                SendMessageW(hwnd, 0x0080, 1, icons.big as isize);
+            }
+        }
+        1
+    }
+    unsafe {
+        let module = GetModuleHandleW(std::ptr::null());
+        let small = LoadImageW(
+            module,
+            1,
+            1,
+            GetSystemMetrics(49),
+            GetSystemMetrics(50),
+            0x0000_8000,
+        );
+        let big = LoadImageW(
+            module,
+            1,
+            1,
+            GetSystemMetrics(11),
+            GetSystemMetrics(12),
+            0x0000_8000,
+        );
+        if !small.is_null() || !big.is_null() {
+            let icons = Icons {
+                pid: GetCurrentProcessId(),
+                small,
+                big,
+            };
+            EnumWindows(set_icon, (&icons as *const Icons) as isize);
+        }
+    }
 }

@@ -708,12 +708,9 @@ impl Lab {
             .iter()
             .any(|r| expected.matches_after_backup_cleanup(r))
         {
-            if store
-                .snapshot()
-                .records
-                .iter()
-                .any(|r| path::key(r.text("SrcPath")).ok() == path::key(expected.text("SrcPath")).ok())
-            {
+            if store.snapshot().records.iter().any(|r| {
+                path::key(r.text("SrcPath")).ok() == path::key(expected.text("SrcPath")).ok()
+            }) {
                 return Err("账本记录变化，停止自动修复".into());
             }
             return Ok(());
@@ -944,11 +941,9 @@ impl Lab {
         if self.marker.production.is_some() {
             let ledger = manifest::load(&self.ledger())?;
             let expected = self.record(&state)?;
-            if let Some(record) = ledger
-                .records
-                .iter()
-                .find(|r| path::key(r.text("SrcPath")).ok() == path::key(expected.text("SrcPath")).ok())
-            {
+            if let Some(record) = ledger.records.iter().find(|r| {
+                path::key(r.text("SrcPath")).ok() == path::key(expected.text("SrcPath")).ok()
+            }) {
                 crate::cleanup::ensure_not_pending(record)?;
             }
             if !ledger

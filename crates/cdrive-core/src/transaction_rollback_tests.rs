@@ -489,14 +489,13 @@ fn legacy_prepare_allows_prior_restore_rolled_back_transaction() {
             checkpoint: &hook,
         })
         .is_err());
-    assert_eq!(
-        op.summary().unwrap().phase,
-        Some(Phase::RestoreRolledBack)
-    );
+    assert_eq!(op.summary().unwrap().phase, Some(Phase::RestoreRolledBack));
 
     let legacy_name = format!("LegacyAfterRB-{id}");
     let legacy_source = Path::new(&user.profile).join(&legacy_name);
-    let legacy_target = destination_base(&target).join("UserRoot").join(&legacy_name);
+    let legacy_target = destination_base(&target)
+        .join("UserRoot")
+        .join(&legacy_name);
     fs::create_dir_all(&legacy_target).unwrap();
     fs::write(legacy_target.join("data.txt"), b"legacy-data").unwrap();
     native::create_junction(&legacy_source, &legacy_target).unwrap();
@@ -522,8 +521,7 @@ fn legacy_prepare_allows_prior_restore_rolled_back_transaction() {
         .commit(&records)
         .unwrap();
 
-    let legacy_op =
-        crate::legacy::prepare(&legacy_record, &Capacity::default(), &cancel).unwrap();
+    let legacy_op = crate::legacy::prepare(&legacy_record, &Capacity::default(), &cancel).unwrap();
     assert_eq!(
         legacy_op.restore(&options(&cancel)).unwrap().phase,
         Some(Phase::Restored)

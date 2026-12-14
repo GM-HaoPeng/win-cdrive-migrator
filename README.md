@@ -8,15 +8,15 @@
 
 ---
 
-## Rust + OneUI 桌面版（dev 分支）
+## Rust + OneUI 桌面版（v2.0.0）
 
 普通用户操作入口已简化为“搬移文件夹 / 搬移记录 / 垃圾清理 / 中断处理 / 设置”。搬移按“扫描 → 勾选 → 下一步确认”进行；记录详情直接提供“搬回 C 盘”和旧备份清理，技术详情、高级设置与测试工具按需展开。说明与验收见 [易用性优化](docs/simple-ui-validation.md)。
 
 普通 Cargo/IDE 构建已支持本地 SDK 默认配置；首次初始化及运行命令见 [构建说明](docs/building.md)。原 `build-m0.ps1` / `build-m1.ps1` 入口继续可用。
 
-正式应用的 Cargo 包与可执行文件统一为 `win-cdrive-migrator`。IDE 选择共享配置 **Run Win CDrive Migrator**；仓库根执行 `cargo run --locked` 也会启动正式应用。便携 ZIP 命名为 `win-cdrive-migrator-0.1.0-windows-x64.zip`。M0/M1 仅作为开发阶段编号，500 行交互原型另命名为 `cdrive-ui-lab`。新版侧栏、目录列表与浅深色设计见 [界面复核](docs/ui-refresh.md)。
+正式应用的 Cargo 包与可执行文件统一为 `win-cdrive-migrator`。IDE 选择共享配置 **Run Win CDrive Migrator**；仓库根执行 `cargo run --locked` 也会启动正式应用。便携 ZIP 命名为 `win-cdrive-migrator-2.0.0-windows-x64.zip`。M0/M1 仅作为开发阶段编号，500 行交互原型另命名为 `cdrive-ui-lab`。新版侧栏、目录列表与浅深色设计见 [界面复核](docs/ui-refresh.md)。
 
-**真实目录迁移与还原已接入**：运行 `powershell -NoProfile -File scripts/build.ps1 -Action Run`；运行包为 `artifacts/win-cdrive-migrator-0.1.0-windows-x64/`。候选目录 checkbox 多选 → 逐项预检 → 确认方案 → 串行迁移，默认保留备份。迁移记录支持本 Rust 版本创建事务的还原；恢复任务需单独核对确认。在记录详情可验收后清理旧备份、移除过时记录；已还原但保留的旧备份也会列出。符合路径与身份规则的历史 BAT 记录也可检查还原方案，从目标当前数据还原，不依赖已删除的旧备份或文本日志。新增垃圾清理页，按类别扫描、勾选、检查范围并确认后删除；支持八类缓存及迁移日志（默认保留最新 5 份）。安全边界见 [历史还原与垃圾清理验收](docs/junk-legacy-validation.md)。两个 BAT 保持原样。范围和异常恢复见 [清理安全契约与验收](docs/cleanup-validation.md)。
+**真实目录迁移与还原已接入**：运行 `powershell -NoProfile -File scripts/build.ps1 -Action Run`；运行包为 `artifacts/win-cdrive-migrator-2.0.0-windows-x64/`。候选目录 checkbox 多选 → 逐项预检 → 确认方案 → 串行迁移，默认保留备份。迁移记录支持本 Rust 版本创建事务的还原；恢复任务需单独核对确认。在记录详情可验收后清理旧备份、移除过时记录；已还原但保留的旧备份也会列出。符合路径与身份规则的历史 BAT 记录也可检查还原方案，从目标当前数据还原，不依赖已删除的旧备份或文本日志。新增垃圾清理页，按类别扫描、勾选、检查范围并确认后删除；支持八类缓存及迁移日志（默认保留最新 5 份）。安全边界见 [历史还原与垃圾清理验收](docs/junk-legacy-validation.md)。两个 BAT 保持原样。范围和异常恢复见 [清理安全契约与验收](docs/cleanup-validation.md)。
 
 参见 [真实目录安全契约与验收](docs/m1-production-validation.md)、[M1b 实验室验收](docs/m1b-lab-validation.md)、[页面设计与操作逻辑](docs/m1a-design.md)。页面按 Apple HIG 的通用原则设计，同时保留 Windows 原生窗口习惯。干净 Windows 10/11 发布环境继续待验。
 

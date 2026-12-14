@@ -538,9 +538,9 @@ pub fn execute(
         fields.insert("BackupState".into(), "deleted".into());
         fields.insert("BackupDeletedAt".into(), native::utc_now().into());
         records[index] = MigrationRecord::from_value(value)?;
-        store
-            .commit(&records)
-            .map_err(|e| format!("备份已删完，但账本未提交：{e}。请从同一记录重新预检完成记账。"))?;
+        store.commit(&records).map_err(|e| {
+            format!("备份已删完，但账本未提交：{e}。请从同一记录重新预检完成记账。")
+        })?;
     }
     intent.step = Step::Committed;
     save(&intent).map_err(|e| format!("备份与账本已完成，清理日志收尾失败：{e}"))?;

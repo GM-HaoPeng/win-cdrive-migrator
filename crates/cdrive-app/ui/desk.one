@@ -30,6 +30,14 @@
           <Button v-if="scan_has_results" variant="primary" @click="preview">下一步：确认搬移</Button>
           <Button v-if="busy" class="secondary" @click="cancel">停止当前任务</Button>
         </Row>
+        <Column v-if="show_progress" class="progress-card">
+          <Row align="center">
+            <Text :text="progress_title" grow="1" basis="0" class="progress-title" max-lines="1" />
+            <Text :text="progress_percent" class="progress-percent" />
+          </Row>
+          <Progress :value="task_progress" />
+          <Text :text="progress_detail" max-lines="2" :tooltip="progress_detail" class="row-meta" />
+        </Column>
         <Checkbox v-if="junk_page" text="保留最近 5 份操作日志" v-model="keep_logs" />
         <Column v-if="junk_review" class="lab-tools">
           <Checkbox text="我已核对范围，确认删除所列文件（不可撤销）" v-model="junk_ack" />
@@ -207,4 +215,7 @@ Checkbox.directory-check { color: var(--ink); border-color: var(--control-edge);
 TextArea.details { color: var(--ink); background-color: var(--surface); border-width: 1px; border-color: var(--edge); border-radius: 12px; padding: 16px; font-size: 14px; }
 Column.status-area { padding: 10px 12px; background-color: var(--sidebar); border-radius: 10px; }
 Text.status { color: var(--muted); font-size: 12px; }
+Column.progress-card { padding: 14px 16px; gap: 8px; background-color: var(--surface); border-width: 1px; border-color: var(--edge); border-radius: 12px; }
+Text.progress-title { font-size: 13px; font-weight: 600; color: var(--ink); }
+Text.progress-percent { font-size: 13px; font-weight: 600; color: var(--accent-text); }
 </style>

@@ -63,6 +63,11 @@ model Desk {
     r detail: utf8
     r status: utf8
     r busy: bool
+    r show_progress: bool
+    r task_progress: f64
+    r progress_title: utf8
+    r progress_percent: utf8
+    r progress_detail: utf8
     r idle: bool
     r can_preview: bool
     r show_list: bool

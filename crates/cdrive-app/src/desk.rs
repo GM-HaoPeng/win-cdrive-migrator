@@ -84,13 +84,13 @@ enum Payload {
     Volumes(Vec<cdrive_core::Result<VolumeMedia>>),
     SettingsSaved(cdrive_core::Result<(Settings, Option<[u8; 32]>)>),
     Preview(Vec<(String, cdrive_core::Result<preflight::Preview>)>),
-    PreviewProgress(String),
+    PreviewProgress(String, f64),
     Error(String),
     Lab(cdrive_core::Result<lab::Summary>),
     LabProgress(String),
     RestoreReady(cdrive_core::Result<(String, lab::Summary)>),
     Recovery(cdrive_core::Result<Vec<transaction::Pending>>),
-    RealProgress(String),
+    RealProgress(String, f64),
     RealDone(String, bool, usize),
     CleanupReady(cdrive_core::Result<cleanup::Plan>),
     CleanupDone(cdrive_core::Result<String>),
@@ -229,6 +229,10 @@ pub struct Desk {
     contexts: Vec<VmContext>,
     generation: u64,
     busy: bool,
+    task_progress: f64,
+    progress_title: String,
+    progress_percent: String,
+    progress_detail: String,
     cancelling: bool,
     cancel_flag: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -345,6 +349,10 @@ impl Desk {
             contexts: Vec::new(),
             generation: 0,
             busy: false,
+            task_progress: 0.0,
+            progress_title: String::new(),
+            progress_percent: String::new(),
+            progress_detail: String::new(),
             cancelling: false,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             worker: None,
@@ -439,6 +447,11 @@ impl Desk {
                 page::DETAIL,
                 page::STATUS,
                 page::BUSY,
+                page::SHOW_PROGRESS,
+                page::TASK_PROGRESS,
+                page::PROGRESS_TITLE,
+                page::PROGRESS_PERCENT,
+                page::PROGRESS_DETAIL,
                 page::IDLE,
                 page::CAN_PREVIEW,
                 page::REAL_REVIEW,
@@ -478,8 +491,19 @@ impl Desk {
         for cx in &self.contexts {
             cx.notify(page::STATUS)?;
             cx.notify(page::SUMMARY)?;
+            cx.notify(page::TASK_PROGRESS)?;
+            cx.notify(page::PROGRESS_TITLE)?;
+            cx.notify(page::PROGRESS_PERCENT)?;
+            cx.notify(page::PROGRESS_DETAIL)?;
         }
         Ok(())
+    }
+    fn set_progress(&mut self, value: f64, title: impl Into<String>, detail: impl Into<String>) {
+        let clamped = value.clamp(0.0, 1.0);
+        self.task_progress = clamped;
+        self.progress_title = title.into();
+        self.progress_percent = format!("{}%", (clamped * 100.0).round() as u32);
+        self.progress_detail = detail.into();
     }
     fn review_process_targets(&self) -> Vec<(String, String)> {
         match &self.pending_real {
@@ -709,6 +733,9 @@ impl Desk {
                 self.worker = Some(worker);
                 self.busy = true;
                 self.cancelling = false;
+                let title = self.heading.clone();
+                let detail = self.status.clone();
+                self.set_progress(0.03, title, detail);
             }
             Err(e) => self.status = format!("无法启动后台任务：{e}"),
         }
@@ -802,14 +829,14 @@ impl Desk {
         }
         let progress_only = matches!(
             &message.payload,
-            Payload::LabProgress(_) | Payload::RealProgress(_) | Payload::PreviewProgress(_)
+            Payload::LabProgress(_) | Payload::RealProgress(_, _) | Payload::PreviewProgress(_, _)
         );
         let terminal = !matches!(
             &message.payload,
             Payload::Scan(_, false)
                 | Payload::LabProgress(_)
-                | Payload::RealProgress(_)
-                | Payload::PreviewProgress(_)
+                | Payload::RealProgress(_, _)
+                | Payload::PreviewProgress(_, _)
         );
         // Results must stay visible; only an explicitly opened record uses the concise card.
         if matches!(
@@ -959,6 +986,30 @@ impl Desk {
                 } else {
                     "正在扫描用户目录".into()
                 };
+                if !done {
+                    let frac = if self.report.directories_total > 0 {
+                        (self.report.directories_done as f64 / self.report.directories_total as f64)
+                            .clamp(0.04, 0.98)
+                    } else {
+                        0.08
+                    };
+                    let detail = if progress.current.is_empty() {
+                        format!(
+                            "已完成 {} / {} 个目录 · 已检查 {} 项",
+                            self.report.directories_done,
+                            self.report.directories_total,
+                            self.report.visited
+                        )
+                    } else {
+                        format!(
+                            "已完成 {} / {} 个目录 · 正在检查：{}",
+                            self.report.directories_done,
+                            self.report.directories_total,
+                            progress.current
+                        )
+                    };
+                    self.set_progress(frac, "正在扫描大目录", detail);
+                }
                 self.sync_scan()?;
             }
             Payload::Volumes(values) => {
@@ -1103,9 +1154,10 @@ impl Desk {
                     }
                 }
             }
-            Payload::PreviewProgress(message) => {
+            Payload::PreviewProgress(message, frac) => {
                 self.summary = message.clone();
-                self.status = message;
+                self.status = message.clone();
+                self.set_progress(frac, "正在核对搬移方案", message);
             }
             Payload::Preview(results) => {
                 let total = results.len();
@@ -1271,8 +1323,10 @@ impl Desk {
                     }
                 }
             }
-            Payload::RealProgress(value) => {
-                self.status = value;
+            Payload::RealProgress(value, frac) => {
+                self.status = value.clone();
+                let title = self.heading.clone();
+                self.set_progress(frac, title, value);
             }
             Payload::RealDone(details, failed, completed) => {
                 self.real_work = false;
@@ -1352,7 +1406,10 @@ impl Desk {
             }
             Payload::Error(e) => self.status = e,
             Payload::LabProgress(phase) => {
-                self.status = stage_label(&phase);
+                let label = stage_label(&phase);
+                let frac = stage_progress(&phase).unwrap_or(self.task_progress.max(0.15));
+                self.status = label.clone();
+                self.set_progress(frac, "测试实验室 · 正在执行", label);
             }
             Payload::Lab(result) => {
                 self.lab_work = false;
@@ -1387,6 +1444,8 @@ impl Desk {
         }
         if terminal {
             self.busy = false;
+            self.task_progress = 0.0;
+            self.progress_percent.clear();
             self.cancelling = false;
             self.close_prompt = false;
             self.close_prompt_saved = None;
@@ -1649,10 +1708,10 @@ impl Desk {
         self.heading = "正在处理目录".into();
         self.summary = "正在逐个处理。失败或停止后会尝试安全恢复，不会继续处理后面的项目。".into();
         self.start(move |generation, cancel, sender| {
-            let emit = |value: String| {
+            let emit = |value: String, frac: f64| {
                 sender(Message {
                     generation,
-                    payload: Payload::RealProgress(value),
+                    payload: Payload::RealProgress(value, frac),
                 })
             };
             let mut results = vec![];
@@ -1660,15 +1719,30 @@ impl Desk {
             let mut completed = 0;
             let restore = matches!(&action, RealAction::Restore(_));
             match action {
-                RealAction::LegacyRestore(record,capacity) => {
-                    let progress=|phase:&str|emit(stage_label(phase));
-                    let options=RunOptions{cancel:&cancel,progress:&progress,checkpoint:&lab::no_checkpoint};
-                    let result=legacy::prepare(&record,&capacity,&cancel).and_then(|op|op.restore(&options));
-                    failed=result.is_err();completed=usize::from(!failed);
-                    results.push(result.map(|s|s.details).unwrap_or_else(|e|format!("历史还原未完成\n{e}\n请在恢复任务检查状态。")));
+                RealAction::LegacyRestore(record, capacity) => {
+                    let progress = |phase: &str| {
+                        emit(
+                            stage_label(phase),
+                            stage_progress(phase).unwrap_or(0.5),
+                        )
+                    };
+                    let options = RunOptions {
+                        cancel: &cancel,
+                        progress: &progress,
+                        checkpoint: &lab::no_checkpoint,
+                    };
+                    emit("正在核验历史记录并建立还原事务…".into(), 0.08);
+                    let result = legacy::prepare(&record, &capacity, &cancel)
+                        .and_then(|op| op.restore(&options));
+                    failed = result.is_err();
+                    completed = usize::from(!failed);
+                    results.push(result.map(|s| s.details).unwrap_or_else(|e| {
+                        format!("历史还原未完成\n{e}\n请在恢复任务检查状态。")
+                    }));
                 }
                 RealAction::Migrate(candidates, target, policy) => {
                     let user = native::user_context();
+                    let total_items = candidates.len().max(1) as f64;
                     let mut processed = 0;
                     for (i, candidate) in candidates.iter().enumerate() {
                         if cancel.load(Ordering::Acquire) {
@@ -1677,31 +1751,69 @@ impl Desk {
                             break;
                         }
                         processed += 1;
-                        emit(format!(
-                            "第 {} / {} 项 · {} · 重新预检",
-                            i + 1,
-                            candidates.len(),
-                            candidate.name
-                        ));
+                        let item_base = i as f64 / total_items;
+                        let item_span = 1.0 / total_items;
+                        let expected_entries =
+                            (candidate.stats.files + candidate.stats.directories).max(1) as f64;
+                        emit(
+                            format!(
+                                "第 {} / {} 项 · {} · 重新预检",
+                                i + 1,
+                                candidates.len(),
+                                candidate.name
+                            ),
+                            (item_base + item_span * 0.02).clamp(0.02, 0.99),
+                        );
                         let result = (|| {
                             let user = user.as_ref().map_err(Clone::clone)?;
                             let baseline_start = std::time::Instant::now();
                             let mut last_baseline = baseline_start;
-                            emit(format!("第 {} 项 · {} · 检查文件和访问权限（尚未搬移）", i + 1, candidate.name));
-                            let operation = Operation::prepare_with_policy_progress(user, candidate, &target, &cancel, &policy, |count| {
-                                if last_baseline.elapsed() >= std::time::Duration::from_millis(120) {
-                                    last_baseline = std::time::Instant::now();
-                                    emit(format!("第 {} 项 · {} · 已检查 {count} 个文件和文件夹 · 已耗时 {:.1} 秒（尚未改名或复制）", i + 1, candidate.name, baseline_start.elapsed().as_secs_f64()));
-                                }
-                            })?;
+                            emit(
+                                format!(
+                                    "第 {} 项 · {} · 检查文件和访问权限（尚未搬移）",
+                                    i + 1,
+                                    candidate.name
+                                ),
+                                (item_base + item_span * 0.04).clamp(0.02, 0.99),
+                            );
+                            let operation = Operation::prepare_with_policy_progress(
+                                user,
+                                candidate,
+                                &target,
+                                &cancel,
+                                &policy,
+                                |count| {
+                                    if last_baseline.elapsed()
+                                        >= std::time::Duration::from_millis(120)
+                                    {
+                                        last_baseline = std::time::Instant::now();
+                                        let ratio =
+                                            (count as f64 / expected_entries).clamp(0.0, 1.0);
+                                        emit(
+                                            format!(
+                                                "第 {} 项 · {} · 已检查 {count} 个文件和文件夹 · 已耗时 {:.1} 秒（尚未改名或复制）",
+                                                i + 1,
+                                                candidate.name,
+                                                baseline_start.elapsed().as_secs_f64()
+                                            ),
+                                            (item_base + item_span * (0.04 + 0.26 * ratio))
+                                                .clamp(0.02, 0.99),
+                                        );
+                                    }
+                                },
+                            )?;
                             let root = operation.root().display().to_string();
                             let progress = |phase: &str| {
-                                emit(format!(
-                                    "第 {} 项 · {} · {}",
-                                    i + 1,
-                                    candidate.name,
-                                    stage_label(phase)
-                                ))
+                                let local = stage_progress(phase).unwrap_or(0.55);
+                                emit(
+                                    format!(
+                                        "第 {} 项 · {} · {}",
+                                        i + 1,
+                                        candidate.name,
+                                        stage_label(phase)
+                                    ),
+                                    (item_base + item_span * local).clamp(0.02, 0.99),
+                                )
                             };
                             let options = RunOptions {
                                 cancel: &cancel,
@@ -1738,7 +1850,12 @@ impl Desk {
                     }
                 }
                 RealAction::Restore(root) | RealAction::Recover(root) => {
-                    let progress = |phase: &str| emit(stage_label(phase));
+                    let progress = |phase: &str| {
+                        emit(
+                            stage_label(phase),
+                            stage_progress(phase).unwrap_or(0.5),
+                        )
+                    };
                     let options = RunOptions {
                         cancel: &cancel,
                         progress: &progress,
@@ -2093,6 +2210,21 @@ impl DeskVm for Desk {
     fn busy(&self) -> bool {
         self.busy && !self.cancelling
     }
+    fn show_progress(&self) -> bool {
+        self.busy && !self.close_prompt
+    }
+    fn task_progress(&self) -> f64 {
+        self.task_progress
+    }
+    fn progress_title(&self) -> &str {
+        &self.progress_title
+    }
+    fn progress_percent(&self) -> &str {
+        &self.progress_percent
+    }
+    fn progress_detail(&self) -> &str {
+        &self.progress_detail
+    }
     fn idle(&self) -> bool {
         !self.busy
     }
@@ -2385,11 +2517,14 @@ impl DeskVm for Desk {
                 return self.start(move |generation, cancel, sender| {
                     Payload::JunkScanned(user.and_then(|user| {
                         junk::scan(&user, &cancel, &|count| {
+                            let frac =
+                                (1.0 - 1.0 / (1.0 + count as f64 / 4000.0)).clamp(0.05, 0.95);
                             sender(Message {
                                 generation,
-                                payload: Payload::RealProgress(format!(
-                                    "已检查 {count} 个缓存条目"
-                                )),
+                                payload: Payload::RealProgress(
+                                    format!("已检查 {count} 个缓存条目"),
+                                    frac,
+                                ),
                             });
                         })
                     }))
@@ -2419,6 +2554,18 @@ impl DeskVm for Desk {
                 if !self.can_confirm_junk() {
                     return Ok(());
                 }
+                let total_files: u64 = self
+                    .junk_snapshot
+                    .as_ref()
+                    .map(|s| {
+                        self.junk_selected
+                            .iter()
+                            .filter_map(|i| s.categories.get(*i))
+                            .map(|c| c.count as u64)
+                            .sum()
+                    })
+                    .unwrap_or(1)
+                    .max(1);
                 let Some(plan) = self.junk_plan.take() else {
                     return Ok(());
                 };
@@ -2431,11 +2578,13 @@ impl DeskVm for Desk {
                 return self.start(move |generation, cancel, sender| {
                     Payload::JunkDone(user.and_then(|user| {
                         junk::execute(&user, &plan, &cancel, &|count| {
+                            let frac = (count as f64 / total_files as f64).clamp(0.04, 0.99);
                             sender(Message {
                                 generation,
-                                payload: Payload::RealProgress(format!(
-                                    "已删除 {count} 个缓存文件"
-                                )),
+                                payload: Payload::RealProgress(
+                                    format!("已删除 {count} / {total_files} 个缓存文件"),
+                                    frac,
+                                ),
                             });
                         })
                     }))
@@ -2477,11 +2626,14 @@ impl DeskVm for Desk {
                 return self.start(move |generation, cancel, sender| {
                     let progress = |count| {
                         if count % 64 == 0 {
+                            let frac =
+                                (1.0 - 1.0 / (1.0 + count as f64 / 2000.0)).clamp(0.05, 0.96);
                             sender(Message {
                                 generation,
-                                payload: Payload::RealProgress(format!(
-                                    "已删除 {count} 个备份条目；当前目标数据保持不变"
-                                )),
+                                payload: Payload::RealProgress(
+                                    format!("已删除 {count} 个备份条目；当前目标数据保持不变"),
+                                    frac,
+                                ),
                             });
                         }
                     };
@@ -2816,7 +2968,14 @@ impl DeskVm for Desk {
                                 previous = (index, phase);
                                 last = std::time::Instant::now();
                                 let current = candidates.get(index).map_or("", |c| c.name.as_str());
-                                sender(Message { generation, payload: Payload::PreviewProgress(format!("第 {} / {} 项 · {current} · {phase} · 已检查 {count} 个条目 · 已耗时 {:.1} 秒", index + 1, candidates.len(), start.elapsed().as_secs_f64())) });
+                                let expected = candidates
+                                    .get(index)
+                                    .map(|c| (c.stats.files + c.stats.directories).max(1) as f64)
+                                    .unwrap_or(1.0);
+                                let item_frac = (count as f64 / expected).clamp(0.0, 1.0);
+                                let frac = ((index as f64 + item_frac) / candidates.len().max(1) as f64)
+                                    .clamp(0.04, 0.98);
+                                sender(Message { generation, payload: Payload::PreviewProgress(format!("第 {} / {} 项 · {current} · {phase} · 已检查 {count} 个条目 · 已耗时 {:.1} 秒", index + 1, candidates.len(), start.elapsed().as_secs_f64()), frac) });
                             }
                         }))
                     })();
@@ -2850,6 +3009,41 @@ fn format_size(bytes: u64) -> String {
         format!("{:.0} KiB", bytes as f64 / 1024.0)
     } else {
         format!("{bytes} B")
+    }
+}
+fn stage_progress(value: &str) -> Option<f64> {
+    match value {
+        "Prepared" => Some(0.32),
+        "IsolateIntent" => Some(0.35),
+        "SourceIsolated" => Some(0.38),
+        "CopyIntent" => Some(0.42),
+        "Copied" => Some(0.76),
+        "Verified" => Some(0.88),
+        "PublishIntent" => Some(0.92),
+        "Published" => Some(0.95),
+        "LedgerIntent" => Some(0.97),
+        "Migrated" => Some(1.0),
+        "RestoreIsolateIntent" => Some(0.15),
+        "RestoreSourceIsolated" => Some(0.22),
+        "RestoreCopyIntent" => Some(0.30),
+        "RestoreVerified" => Some(0.82),
+        "RestoreUnlinkIntent" => Some(0.88),
+        "RestoreLinkRemoved" => Some(0.91),
+        "RestorePublishIntent" => Some(0.94),
+        "RestorePublished" => Some(0.96),
+        "RestoreLedgerIntent" => Some(0.98),
+        "Restored" => Some(1.0),
+        _ if value.starts_with("正在复制") => {
+            let secs = value
+                .split("已用 ")
+                .nth(1)
+                .and_then(|s| s.split(' ').next())
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.0);
+            Some((0.44 + 0.28 * (1.0 - 1.0 / (1.0 + secs / 25.0))).clamp(0.44, 0.72))
+        }
+        _ if value.contains("回滚") => Some(0.90),
+        _ => None,
     }
 }
 fn stage_label(value: &str) -> String {

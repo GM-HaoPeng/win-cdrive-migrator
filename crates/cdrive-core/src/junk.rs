@@ -362,13 +362,6 @@ fn scan_roots_bounded(
                     );
                     continue;
                 }
-                if let Err(e) = path::check_ancestors(&dir.to_string_lossy(), false) {
-                    issue(
-                        &mut snapshot.issues,
-                        format!("[路径检查失败] {}：{e}", dir.display()),
-                    );
-                    continue;
-                }
                 let entries = match fs::read_dir(path::extended(&dir)) {
                     Ok(v) => v,
                     Err(e) => {
@@ -410,7 +403,9 @@ fn scan_roots_bounded(
                         if index != 8 && protected_path(&protected, &p) {
                             return Ok(());
                         }
-                        let m = fs::symlink_metadata(path::extended(&p))
+                        // Windows DirEntry caches WIN32_FIND_DATAW without following reparse points.
+                        let m = entry
+                            .metadata()
                             .map_err(|e| format!("[读取文件属性失败] {}：{e}", p.display()))?;
                         if path::is_reparse(&m) {
                             issue(
@@ -427,6 +422,7 @@ fn scan_roots_bounded(
                         }
                         let filename = entry.file_name().to_string_lossy().to_lowercase();
                         if !m.is_file()
+                            || (m.file_attributes() & (0x400 | 1) != 0)
                             || (flat
                                 && ((index == 7
                                     && !(filename.starts_with("thumbcache_")
@@ -435,7 +431,7 @@ fn scan_roots_bounded(
                         {
                             return Ok(());
                         }
-                        let (id, attrs, links) = native::entry_info(&p)
+                        let (id, attrs, links) = native::entry_info_fast(&p)
                             .map_err(|e| format!("[读取对象身份失败] {}：{e}", p.display()))?;
                         if attrs & (0x400 | 1) != 0 || links != 1 {
                             return Ok(());

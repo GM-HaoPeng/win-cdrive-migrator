@@ -81,6 +81,7 @@
         </Row>
         <Row v-if="real_review" wrap="true">
           <Button variant="primary" :text="real_confirm_label" @click="confirm_real" />
+          <Button v-if="has_locking_processes" class="destructive" :text="kill_processes_label" @click="kill_locking_processes" />
         </Row>
         <Row v-if="can_restore_real" wrap="true">
           <Button variant="primary" @click="request_restore_real">搬回 C 盘…</Button>

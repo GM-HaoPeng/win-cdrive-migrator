@@ -1,5 +1,6 @@
 //! Small audited Win32 boundary. Handles and allocated strings have single owners.
 pub mod media;
+pub mod process;
 use crate::{path, Result};
 use std::{
     ffi::c_void,
@@ -372,7 +373,13 @@ pub fn rename_unique(from: &Path, to: &Path) -> Result<()> {
         )
     } == 0
     {
-        return Err(os_error("原子隔离改名失败，未覆盖任何目录"));
+        let err = std::io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(5 | 32)) {
+            return Err(format!(
+                "目录改名隔离失败（可能正被软件占用或权限不足，请先关闭相关软件后重试）：{err}"
+            ));
+        }
+        return Err(format!("原子隔离改名失败，未覆盖任何目录：{err}"));
     }
     Ok(())
 }
@@ -874,13 +881,9 @@ pub fn atomic_replace(from: &Path, to: &Path, backup: Option<&Path>) -> Result<(
     }
 }
 
-pub fn entry_info(value: &Path) -> Result<(DirectoryIdentity, u32, u32)> {
-    let parent = value.parent().ok_or("对象没有父目录")?;
-    let normal_parent = parent
-        .to_string_lossy()
-        .trim_start_matches("\\\\?\\")
-        .to_string();
-    path::check_ancestors(&normal_parent, false)?;
+/// Fast handle-based identity/attributes/link-count read when callers have
+/// already verified `root` and every intermediate directory top-down.
+pub(crate) fn entry_info_fast(value: &Path) -> Result<(DirectoryIdentity, u32, u32)> {
     let file = OpenOptions::new()
         .access_mode(0)
         .share_mode(7)
@@ -899,6 +902,15 @@ pub fn entry_info(value: &Path) -> Result<(DirectoryIdentity, u32, u32)> {
         info.attributes,
         info.links,
     ))
+}
+pub fn entry_info(value: &Path) -> Result<(DirectoryIdentity, u32, u32)> {
+    let parent = value.parent().ok_or("对象没有父目录")?;
+    let normal_parent = parent
+        .to_string_lossy()
+        .trim_start_matches("\\\\?\\")
+        .to_string();
+    path::check_ancestors(&normal_parent, false)?;
+    entry_info_fast(value)
 }
 
 #[repr(C)]

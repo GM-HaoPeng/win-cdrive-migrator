@@ -80,7 +80,7 @@ pub fn inventory_with_capacity(
             ));
         }
         native::reject_alternate_streams(&item)?;
-        if !metadata.is_dir() && (!metadata.is_file() || native::entry_info(&item)?.2 != 1) {
+        if !metadata.is_dir() && (!metadata.is_file() || native::entry_info_fast(&item)?.2 != 1) {
             return Err(format!("不支持硬链接或特殊文件：{}", item.display()));
         }
         let relative = item.strip_prefix(&long_root).map_err(|e| e.to_string())?;
@@ -103,26 +103,31 @@ pub fn inventory_with_capacity(
         } else {
             0
         };
+        let sec = if security {
+            Some(native::file_security(&item)?)
+        } else {
+            None
+        };
+        let approx_entry = 128usize
+            .saturating_add(relative.len())
+            .saturating_add(sec.as_deref().map_or(0, str::len));
         result.entries.push(Entry {
             relative: relative.clone(),
             directory: metadata.is_dir(),
             bytes,
             modified_100ns: metadata.last_write_time(),
             attributes: attrs & 0x37,
-            security: if security {
-                Some(native::file_security(&item)?)
-            } else {
-                None
-            },
+            security: sec,
         });
-        encoded_entries = encoded_entries
-            .saturating_add(encoded_size(result.entries.last().ok_or("核验条目缺失")?)?)
-            .saturating_add(1);
-        if security && encoded_entries > capacity.baseline_bytes() {
-            return Err(format!(
-                "完整元数据超过 {} MiB 基线上限；可在设置中调整，原目录保持不动",
-                capacity.baseline_mib
-            ));
+        encoded_entries = encoded_entries.saturating_add(approx_entry);
+        if security && encoded_entries > capacity.baseline_bytes().saturating_add(64 * 1024) {
+            // Re-check exact JSON size only when the fast estimate approaches the cap.
+            if encoded_size(&result)? > capacity.baseline_bytes() {
+                return Err(format!(
+                    "完整元数据超过 {} MiB 基线上限；可在设置中调整，原目录保持不动",
+                    capacity.baseline_mib
+                ));
+            }
         }
         progress(result.entries.len() as u64);
         if metadata.is_dir() {

@@ -98,7 +98,10 @@ model Desk {
     command request_remove_record() when can_remove_record
     command confirm_cleanup() when can_confirm_cleanup
     r real_confirm_label: utf8
+    r has_locking_processes: bool
+    r kill_processes_label: utf8
     command confirm_real() when can_confirm_real
+    command kill_locking_processes() when has_locking_processes
     command request_restore_real() when can_restore_real
     command show_recovery() when idle
     command continue_task()

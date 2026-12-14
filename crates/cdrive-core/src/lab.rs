@@ -205,7 +205,7 @@ fn move_unique(from: &Path, to: &Path) -> Result<()> {
     path::check_ancestors(&from.parent().ok_or("无父目录")?.to_string_lossy(), false)?;
     path::check_ancestors(&to.parent().ok_or("无父目录")?.to_string_lossy(), false)?;
     require_missing(to)?;
-    native::atomic_replace(from, to, None)
+    native::rename_unique(from, to)
 }
 fn same_volume(saved: &Volume, value: &Path) -> Result<()> {
     let current = native::volume(&value.to_string_lossy())?;
@@ -916,8 +916,6 @@ impl Lab {
             &self.target(),
             state.target_id.as_ref().ok_or("缺少目标身份")?,
         )?;
-        self.compare_at(&state.baseline, &self.backup(), options)?;
-        self.compare_at(&state.baseline, &self.target(), options)?;
         state.may_have_published = true;
         self.phase(state, previous, Phase::PublishIntent, options)?;
         require_missing(&self.source())?;

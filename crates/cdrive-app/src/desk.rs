@@ -7,6 +7,7 @@ use cdrive_core::{
     native::{
         self,
         media::{self, MediaType, VolumeMedia},
+        process::{self, RunningProcess},
         UserContext, Volume,
     },
     path, preflight,
@@ -98,6 +99,7 @@ enum Payload {
     LegacyRestoreReady(
         cdrive_core::Result<(manifest::MigrationRecord, settings::Capacity, lab::Summary)>,
     ),
+    ProcessesKilled(Vec<u32>, Vec<(u32, String)>, Vec<RunningProcess>),
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
@@ -247,6 +249,9 @@ pub struct Desk {
     restore_record: Option<manifest::MigrationRecord>,
     recovery: Vec<transaction::Pending>,
     real_confirm_label: String,
+    locking_processes: Vec<RunningProcess>,
+    kill_processes_label: String,
+    review_base_brief: String,
     pending_cleanup: Option<cleanup::Plan>,
     cleanup_ack: bool,
     junk_snapshot: Option<junk::Snapshot>,
@@ -360,6 +365,9 @@ impl Desk {
             restore_record: None,
             recovery: vec![],
             real_confirm_label: String::new(),
+            locking_processes: vec![],
+            kill_processes_label: String::new(),
+            review_base_brief: String::new(),
             pending_cleanup: None,
             cleanup_ack: false,
             junk_snapshot: None,
@@ -445,6 +453,8 @@ impl Desk {
                 page::CLEANUP_ACK_LABEL,
                 page::CLEANUP_CONFIRM_LABEL,
                 page::REAL_CONFIRM_LABEL,
+                page::HAS_LOCKING_PROCESSES,
+                page::KILL_PROCESSES_LABEL,
                 page::SELECTION_SUMMARY,
                 page::TARGET,
                 page::SHOW_LIST,
@@ -463,6 +473,66 @@ impl Desk {
             }
         }
         Ok(())
+    }
+    fn notify_progress(&self) -> VmResult {
+        for cx in &self.contexts {
+            cx.notify(page::STATUS)?;
+            cx.notify(page::SUMMARY)?;
+        }
+        Ok(())
+    }
+    fn review_process_targets(&self) -> Vec<(String, String)> {
+        match &self.pending_real {
+            Some(RealAction::Migrate(candidates, _, _)) => candidates
+                .iter()
+                .map(|c| (c.name.clone(), c.source.clone()))
+                .collect(),
+            Some(RealAction::LegacyRestore(record, _)) => vec![
+                (
+                    record.text("Name").to_owned(),
+                    record.text("SrcPath").to_owned(),
+                ),
+                (
+                    record.text("Name").to_owned(),
+                    record.text("DstPath").to_owned(),
+                ),
+            ],
+            Some(RealAction::Restore(_)) => self
+                .restore_record
+                .as_ref()
+                .map(|r| {
+                    vec![
+                        (r.text("Name").to_owned(), r.text("SrcPath").to_owned()),
+                        (r.text("Name").to_owned(), r.text("DstPath").to_owned()),
+                    ]
+                })
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+    fn update_locking_processes(&mut self, processes: Vec<RunningProcess>) {
+        self.locking_processes = processes;
+        self.kill_processes_label = if self.locking_processes.is_empty() {
+            String::new()
+        } else {
+            format!("结束占用进程（{} 个）", self.locking_processes.len())
+        };
+        if self.locking_processes.is_empty() {
+            self.review_brief = self.review_base_brief.clone();
+        } else {
+            let list = self
+                .locking_processes
+                .iter()
+                .map(|p| format!("  - {} (PID {}) · {}", p.name, p.pid, p.reason))
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.review_brief = format!(
+                "⚠ 检测到 {} 个可能占用所选目录的进程正在运行（搬移前请先保存工作并关闭，或点击上方“结束占用进程”）：\n{}\n\n{}",
+                self.locking_processes.len(),
+                list,
+                self.review_base_brief
+            );
+        }
     }
     pub fn refresh_targets(&mut self) -> VmResult {
         if self.busy {
@@ -730,6 +800,10 @@ impl Desk {
         if message.generation != self.generation {
             return Ok(());
         }
+        let progress_only = matches!(
+            &message.payload,
+            Payload::LabProgress(_) | Payload::RealProgress(_) | Payload::PreviewProgress(_)
+        );
         let terminal = !matches!(
             &message.payload,
             Payload::Scan(_, false)
@@ -799,16 +873,22 @@ impl Desk {
             }
             Payload::LegacyRestoreReady(result) => match result {
                 Ok((record, capacity, snapshot)) => {
-                    self.review_brief = restore_brief(&record);
+                    self.review_base_brief = restore_brief(&record);
                     self.technical_details = false;
                     self.pending_real = Some(RealAction::LegacyRestore(record, capacity));
+                    let targets = self.review_process_targets();
+                    self.update_locking_processes(process::detect_for_targets(&targets));
                     self.page = Page::RealReview;
                     self.heading = "确认搬回 C 盘".into();
                     self.summary = "从当前目标还原最新数据，无需旧备份或文本日志。".into();
                     self.detail = snapshot.details;
                     self.real_confirm_label = "开始搬回 C 盘".into();
-                    self.status =
-                        "请退出相关软件。确认后重新核验并建立恢复事务，保留所有旧副本。".into();
+                    self.status = if self.locking_processes.is_empty() {
+                        "请退出相关软件。确认后重新核验并建立恢复事务，保留所有旧副本。".into()
+                    } else {
+                        "检测到可能占用目录的进程；建议先保存工作并点击“结束占用进程”后再开始。"
+                            .into()
+                    };
                 }
                 Err(e) => {
                     self.page = Page::Details;
@@ -817,6 +897,32 @@ impl Desk {
                     self.status = "未切换路径或修改历史账本。".into();
                 }
             },
+            Payload::ProcessesKilled(terminated, failed, remaining) => {
+                self.update_locking_processes(remaining);
+                self.status = if failed.is_empty() && self.locking_processes.is_empty() {
+                    format!(
+                        "已结束 {} 个占用进程，现在可以点击“{}”继续。",
+                        terminated.len(),
+                        self.real_confirm_label
+                    )
+                } else if failed.is_empty() {
+                    format!(
+                        "已结束 {} 个进程，但仍有 {} 个进程在运行（可能已自动重启）。",
+                        terminated.len(),
+                        self.locking_processes.len()
+                    )
+                } else {
+                    let first_err = failed
+                        .first()
+                        .map(|(pid, e)| format!("PID {pid}: {e}"))
+                        .unwrap_or_default();
+                    format!(
+                        "已结束 {} 个进程，{} 个未能结束（{first_err}）；请手动关闭或以管理员运行。",
+                        terminated.len(),
+                        failed.len()
+                    )
+                };
+            }
             Payload::Scan(progress, done) => {
                 self.report = progress.report;
                 self.summary = format!(
@@ -1010,32 +1116,72 @@ impl Desk {
                     .collect();
                 let batch_error = transaction::check_batch(&plans).err();
                 self.technical_details = false;
-                self.review_brief=format!("将搬移 {} 个文件夹。\n\n{}\n\n开始前请关闭相关软件。程序会先完整检查文件和权限；检查不通过不会搬移。\n\n搬移后先保留 C 盘原文件。软件运行正常后，到“搬移记录”清理旧备份，才会释放对应空间。",plans.len(),plans.iter().map(|p|format!("{}\n从：{}\n搬到：{}\n大小：{}",friendly_name(Path::new(&p.source).file_name().and_then(|s|s.to_str()).unwrap_or(&p.source)),p.source,p.destination,format_size(p.bytes))).collect::<Vec<_>>().join("\n\n"));
+                self.review_base_brief = format!(
+                    "将搬移 {} 个文件夹。\n\n{}\n\n开始前请关闭相关软件。程序会先完整检查文件和权限；检查不通过不会搬移。\n\n搬移后先保留 C 盘原文件。软件运行正常后，到“搬移记录”清理旧备份，才会释放对应空间。",
+                    plans.len(),
+                    plans
+                        .iter()
+                        .map(|p| format!(
+                            "{}\n从：{}\n搬到：{}\n大小：{}",
+                            friendly_name(
+                                Path::new(&p.source)
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or(&p.source)
+                            ),
+                            p.source,
+                            p.destination,
+                            format_size(p.bytes)
+                        ))
+                        .collect::<Vec<_>>()
+                        .join("\n\n")
+                );
+                self.review_brief = self.review_base_brief.clone();
                 self.heading = "查看搬移清单".into();
                 self.summary = format!(
                     "已检查 {total} 项 · {passed} 项基础预检通过 · {} 项未通过",
                     total - passed
                 );
-                self.detail = results
-                    .into_iter()
-                    .map(|(source, result)| match result {
-                        Ok(p) => format!(
-                            "基础预检通过 · {}\n目标：{}\n保留备份：{}\n卷 ID：{}\n{:.2} GiB\n{}",
-                            p.source,
-                            p.destination,
-                            p.backup,
-                            p.target.guid,
-                            p.bytes as f64 / 1073741824.0,
-                            p.notes.join("\n")
-                        ),
-                        Err(e) => format!("未通过 · {source}\n{e}"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n\n────────\n\n");
-                self.pending_real = None;
+                let mut sections = Vec::new();
                 if let Some(error) = &batch_error {
-                    self.detail = format!("批次不能执行：{error}\n\n{}", self.detail);
+                    sections.push(format!("批次不能执行：{error}"));
                 }
+                let mut failed_lines = Vec::new();
+                let mut passed_lines = Vec::new();
+                let shared_notes = plans.first().map(|p| p.notes.join("\n"));
+                for (source, result) in results {
+                    match result {
+                        Err(e) => failed_lines.push(format!("✗ 未通过 · {source}\n  原因：{e}")),
+                        Ok(p) => passed_lines.push(format!(
+                            "✓ 通过 · {}（{}）\n  目标：{}\n  备份：{}",
+                            p.source,
+                            format_size(p.bytes),
+                            p.destination,
+                            p.backup
+                        )),
+                    }
+                }
+                if !failed_lines.is_empty() {
+                    sections.push(format!(
+                        "【未通过项目（{} 项）— 请返回取消勾选或先处理】\n{}",
+                        failed_lines.len(),
+                        failed_lines.join("\n\n")
+                    ));
+                }
+                if !passed_lines.is_empty() {
+                    sections.push(format!(
+                        "【通过项目（{} 项）】\n{}",
+                        passed_lines.len(),
+                        passed_lines.join("\n\n")
+                    ));
+                }
+                if let Some(notes) = shared_notes {
+                    sections.push(format!("【通用说明】\n{notes}"));
+                }
+                self.detail = sections.join("\n\n────────\n\n");
+                self.pending_real = None;
+                self.locking_processes.clear();
+                self.kill_processes_label.clear();
                 if total > 0 && total == passed && batch_error.is_none() && self.sandbox.is_none() {
                     if let Some(volume) = self.preview_target.take() {
                         self.pending_real = Some(RealAction::Migrate(
@@ -1043,28 +1189,47 @@ impl Desk {
                             volume,
                             self.preview_policy.clone(),
                         ));
+                        let targets = self.review_process_targets();
+                        self.update_locking_processes(process::detect_for_targets(&targets));
                         self.page = Page::RealReview;
                         self.heading = "确认搬移".into();
                         self.real_confirm_label = format!("开始搬移（{total} 个文件夹）");
                     }
                 }
-                self.status = "请先退出相关软件。确认后先完整核验，未通过不会改名或复制；逐项执行，原始备份默认保留。".into();
+                self.status = if total > passed {
+                    format!(
+                        "有 {} 项未通过预检（已置顶显示原因）；请返回取消勾选后重试。",
+                        total - passed
+                    )
+                } else if !self.locking_processes.is_empty() {
+                    "检测到可能占用目录的进程；建议先保存工作并点击“结束占用进程”后再开始搬移。"
+                        .into()
+                } else {
+                    "请先退出相关软件。确认后先完整核验，未通过不会改名或复制；逐项执行，原始备份默认保留。".into()
+                };
             }
             Payload::RestoreReady(result) => match result {
                 Ok((root, snapshot)) => {
                     self.technical_details = false;
-                    self.review_brief = self
+                    self.review_base_brief = self
                         .restore_record
                         .as_ref()
                         .map(restore_brief)
                         .unwrap_or_default();
                     self.pending_real = Some(RealAction::Restore(root));
+                    let targets = self.review_process_targets();
+                    self.update_locking_processes(process::detect_for_targets(&targets));
                     self.page = Page::RealReview;
                     self.heading = "确认搬回 C 盘".into();
                     self.summary = "还原使用目标的当前内容，原始备份与还原隔离副本均保留。".into();
                     self.detail = snapshot.details;
                     self.real_confirm_label = "开始搬回 C 盘".into();
-                    self.status = "请关闭正在使用这些文件的相关软件，再开始搬回。".into();
+                    self.status = if self.locking_processes.is_empty() {
+                        "请关闭正在使用这些文件的相关软件，再开始搬回。".into()
+                    } else {
+                        "检测到可能占用目录的进程；建议先保存工作并点击“结束占用进程”后再开始。"
+                            .into()
+                    };
                 }
                 Err(e) => {
                     self.page = Page::Details;
@@ -1112,6 +1277,8 @@ impl Desk {
             Payload::RealDone(details, failed, completed) => {
                 self.real_work = false;
                 self.pending_real = None;
+                self.locking_processes.clear();
+                self.kill_processes_label.clear();
                 self.restore_record = None;
                 self.selected.clear();
                 self.report = Report::default();
@@ -1227,7 +1394,11 @@ impl Desk {
                 self.real_work = false;
             }
         }
-        self.notify()
+        if progress_only {
+            self.notify_progress()
+        } else {
+            self.notify()
+        }
     }
     pub fn select(&mut self, id: &str) -> VmResult {
         if self.page == Page::Junk && !self.busy {
@@ -2050,6 +2221,15 @@ impl DeskVm for Desk {
     fn real_confirm_label(&self) -> &str {
         &self.real_confirm_label
     }
+    fn has_locking_processes(&self) -> bool {
+        self.real_review()
+            && !self.busy
+            && !self.locking_processes.is_empty()
+            && self.sandbox.is_none()
+    }
+    fn kill_processes_label(&self) -> &str {
+        &self.kill_processes_label
+    }
     fn lab_page(&self) -> bool {
         self.page == Page::Lab && !self.close_prompt
     }
@@ -2123,6 +2303,8 @@ impl DeskVm for Desk {
                     return Ok(());
                 }
                 self.pending_real = None;
+                self.locking_processes.clear();
+                self.kill_processes_label.clear();
                 self.pending_cleanup = None;
                 self.pending_lab = None;
                 self.cleanup_ack = false;
@@ -2327,9 +2509,24 @@ impl DeskVm for Desk {
                 if !self.can_confirm_real() {
                     return Ok(());
                 }
+                self.locking_processes.clear();
+                self.kill_processes_label.clear();
                 if let Some(action) = self.pending_real.take() {
                     return self.run_real(action);
                 }
+            }
+            DeskCommand::KillLockingProcesses => {
+                if !self.has_locking_processes() {
+                    return Ok(());
+                }
+                let pids: Vec<u32> = self.locking_processes.iter().map(|p| p.pid).collect();
+                let targets = self.review_process_targets();
+                self.status = format!("正在结束 {} 个占用进程…", pids.len());
+                return self.start(move |_, _, _| {
+                    let (terminated, failed) = process::terminate_processes(&pids);
+                    let remaining = process::detect_for_targets(&targets);
+                    Payload::ProcessesKilled(terminated, failed, remaining)
+                });
             }
             DeskCommand::RequestRestoreReal => {
                 if !self.can_restore_real() {

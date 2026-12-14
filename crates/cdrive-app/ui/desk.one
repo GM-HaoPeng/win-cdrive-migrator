@@ -20,8 +20,12 @@
         <Text text="C 盘空间管理" class="eyebrow" />
         <Text :text="heading" class="page-heading" />
         <Text :text="summary" class="summary" max-lines="3" :tooltip="summary" />
-        <Row class="toolbar" wrap="true">
+        <Row class="toolbar" wrap="true" align="center">
           <Button v-if="can_go_back" class="text-action" :text="back_label" @click="back" />
+          <Button v-if="can_restore_real" class="destructive" @click="request_restore_real">搬回 C 盘…</Button>
+          <Button v-if="can_check_backup" class="secondary" @click="request_clean_backup">清理旧备份，释放空间…</Button>
+          <Button v-if="can_remove_record" class="text-action" :text="record_more_label" @click="toggle_record_more" />
+          <Button v-if="can_toggle_details" class="text-action" :text="technical_label" @click="toggle_technical" />
           <Button v-if="junk_page" variant="primary" @click="scan_junk">扫描可清理文件</Button>
           <Button v-if="junk_page" class="secondary" @click="review_junk">下一步：确认清理</Button>
           <Button v-if="can_show_junk_issues" class="text-action" @click="show_junk_issues">查看扫描详情</Button>
@@ -91,21 +95,13 @@
           <Button variant="primary" :text="real_confirm_label" @click="confirm_real" />
           <Button v-if="has_locking_processes" class="destructive" :text="kill_processes_label" @click="kill_locking_processes" />
         </Row>
-        <Row v-if="can_restore_real" wrap="true">
-          <Button variant="primary" @click="request_restore_real">搬回 C 盘…</Button>
+        <Row v-if="record_more" wrap="true">
+          <Button class="text-action" @click="request_remove_record">检查并移除无效记录…</Button>
         </Row>
-        <Row v-if="record_actions" wrap="true">
-          <Button v-if="can_check_backup" class="secondary" @click="request_clean_backup">清理旧备份，释放空间…</Button>
-          <Button v-if="can_remove_record" class="text-action" :text="record_more_label" @click="toggle_record_more" />
-        </Row>
-        <Button v-if="record_more" class="text-action" @click="request_remove_record">检查并移除无效记录…</Button>
         <Column v-if="cleanup_review" class="lab-tools">
           <Checkbox :text="cleanup_ack_label" v-model="cleanup_ack" class="directory-check" />
           <Button class="destructive" :text="cleanup_confirm_label" @click="confirm_cleanup" />
         </Column>
-        <Row v-if="can_toggle_details" wrap="true">
-          <Button class="text-action" :text="technical_label" @click="toggle_technical" />
-        </Row>
         <Row v-if="scan_has_results" class="selection-bar" wrap="true">
           <Text :text="selection_summary" grow="1" basis="0" class="selection-count" />
           <Button class="text-action" @click="select_all">全选</Button>

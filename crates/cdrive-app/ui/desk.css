@@ -24,6 +24,8 @@ button:pressed { background-color: var(--selected); }
 button.primary { background-color: var(--accent); color: #ffffff; border-width: 0px; font-weight: 600; }
 button.secondary { background-color: var(--selected); color: var(--accent-text); border-width: 0px; }
 button.destructive { background-color: #b3261e; color: #ffffff; border-width: 0px; font-weight: 600; }
+button.destructive:hover { background-color: #931f18; }
+button.destructive:pressed { background-color: #7a1914; }
 button.text-action { background-color: var(--canvas); color: var(--accent-text); border-width: 0px; padding: 6px 9px; font-size: 12px; }
 button.nav { background-color: var(--sidebar); color: var(--ink); border-width: 0px; padding: 10px 8px; font-size: 14px; }
 button.nav:hover { background-color: var(--hover); }

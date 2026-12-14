@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "cdrive-cli"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "cdrive-core",
  "serde_json",
@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "cdrive-core"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -210,7 +210,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "win-cdrive-migrator"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "cdrive-core",
  "oneui",

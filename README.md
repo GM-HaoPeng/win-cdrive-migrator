@@ -8,11 +8,11 @@
 
 ---
 
-## v2.0.0 桌面版快速上手
+## v2.0.1 桌面版快速上手
 
 ### 下载与运行
 
-1. 前往 [Releases](https://github.com/GM-HaoPeng/win-cdrive-migrator/releases) 下载 `win-cdrive-migrator-2.0.0-windows-x64.zip`。
+1. 前往 [Releases](https://github.com/GM-HaoPeng/win-cdrive-migrator/releases) 下载 `win-cdrive-migrator-2.0.1-windows-x64.zip`。
 2. **完整解压**压缩包到任意目录（请确保 `win-cdrive-migrator.exe` 与同目录的 `oneui.dll` 在一起，不要只拷贝 `.exe`）。
 3. 双击 `win-cdrive-migrator.exe` 启动。
 
@@ -25,11 +25,12 @@
 
 ---
 
-## v2.0.0 核心特性
+## v2.x 核心特性
 
 - **简洁引导式桌面界面**：
   - 侧栏包含 **搬移文件夹 / 搬移记录 / 垃圾清理 / 中断处理 / 设置**，自动跟随 Windows 浅色/深色主题。
   - 按 **扫描 → 勾选 → 下一步确认** 完成搬移；技术详情、高级容量设置与测试实验室按需展开。
+  - 搬移记录详情页将“返回搬移记录 / 搬回 C 盘… / 清理旧备份 / 更多操作 / 查看技术详情”收拢于同一排工具栏，并将“搬回 C 盘…”设为红色危险样式以防误触（v2.0.1）。
 - **可恢复事务引擎与自动安全回滚**：
   - 搬移与还原均采用 **同盘原子改名隔离 → `robocopy` 纯复制 → 全量元数据/ADS/硬链接/Owner/Group/DACL 核验 → 切换 NTFS Junction → 原子更新账本**。
   - 全程基于目录身份（卷序列号 + FileID）与祖先目录句柄固定，防止重解析点穿透与并发改名。
@@ -59,7 +60,7 @@ powershell -NoProfile -File scripts/build-m1.ps1 -Action Fmt
 powershell -NoProfile -File scripts/build-m1.ps1 -Action Clippy
 powershell -NoProfile -File scripts/build-m1.ps1 -Action Test
 
-# 打包便携 Release（输出 artifacts/win-cdrive-migrator-2.0.0-windows-x64.zip）
+# 打包便携 Release（输出 artifacts/win-cdrive-migrator-2.0.1-windows-x64.zip）
 powershell -NoProfile -File scripts/build-m1.ps1 -Action Package
 ```
 
@@ -111,7 +112,7 @@ powershell -NoProfile -File scripts/build-m1.ps1 -Action Package
 日常搬移、还原、旧备份清理和用户缓存清理**不需要**，直接双击即可。仅当你需要清理 `C:\Windows\Temp`、`C:\Windows\Minidump`、`SoftwareDistribution\Download` 等系统级缓存时，才需用同一登录账户右键“以管理员身份运行”。
 
 **Q3：为什么双击 `win-cdrive-migrator.exe` 提示缺少 `oneui.dll`？**  
-请解压完整的 `win-cdrive-migrator-2.0.0-windows-x64.zip`，保持 `win-cdrive-migrator.exe` 与 `oneui.dll` 在同一目录下。
+请解压完整的 `win-cdrive-migrator-2.0.1-windows-x64.zip`，保持 `win-cdrive-migrator.exe` 与 `oneui.dll` 在同一目录下。
 
 **Q4：迁移后软件自动更新会有影响吗？**  
 绝大多数情况下完全透明。极少数安装器若采用“删除整个目录再重建”的方式覆盖升级，会把 C 盘联接替换成实体目录（目标盘旧数据不会丢），在“搬移记录”核对或还原时会明确提示，不会误覆盖。

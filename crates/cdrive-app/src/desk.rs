@@ -227,6 +227,7 @@ pub struct Desk {
     settings_baseline: String,
     settings_entries: String,
     settings_directory: String,
+    settings_threshold: String,
     settings_exclusions: String,
     builtin_exclusions: String,
     preview_policy: Policy,
@@ -324,6 +325,7 @@ impl Desk {
                 .destination
                 .as_ref()
                 .map_or_else(String::new, |d| d.base.clone()),
+            settings_threshold: preferences.scan_threshold_mib.to_string(),
             settings_exclusions: preferences.additional_exclusions.join(", "),
             builtin_exclusions: exclusion::builtin_summary(),
             preferences,
@@ -443,6 +445,7 @@ impl Desk {
                 page::SETTINGS_BASELINE,
                 page::SETTINGS_ENTRIES,
                 page::SETTINGS_DIRECTORY,
+                page::SETTINGS_THRESHOLD,
                 page::SETTINGS_EXCLUSIONS,
                 page::BUILTIN_EXCLUSIONS,
                 page::RECORDS_NAV_CLASS,
@@ -782,7 +785,7 @@ impl Desk {
         let threshold = if self.sandbox.is_some() {
             0
         } else {
-            scanner::DEFAULT_THRESHOLD
+            self.preferences.scan_threshold_bytes()
         };
         let focus = self.focus_source.clone();
         let user = self.user.clone();
@@ -1090,6 +1093,7 @@ impl Desk {
                         .destination
                         .as_ref()
                         .map_or_else(String::new, |d| d.base.clone());
+                    self.settings_threshold = self.preferences.scan_threshold_mib.to_string();
                     self.settings_exclusions = self.preferences.additional_exclusions.join(", ");
                     self.update_targets()?;
                     self.status = format!(
@@ -1924,9 +1928,9 @@ impl DeskVm for Desk {
     }
     fn settings_content_height(&self) -> f64 {
         if self.advanced_settings {
-            1480.0
+            1620.0
         } else {
-            510.0
+            660.0
         }
     }
     fn advanced_label(&self) -> &str {
@@ -2204,6 +2208,15 @@ impl DeskVm for Desk {
     fn set_settings_directory(&mut self, value: String, _: &VmContext) -> VmResult {
         if !self.busy {
             self.settings_directory = value;
+        }
+        self.notify()
+    }
+    fn settings_threshold(&self) -> &str {
+        &self.settings_threshold
+    }
+    fn set_settings_threshold(&mut self, value: String, _: &VmContext) -> VmResult {
+        if !self.busy {
+            self.settings_threshold = value;
         }
         self.notify()
     }
@@ -2892,6 +2905,7 @@ impl DeskVm for Desk {
                     .destination
                     .as_ref()
                     .map_or_else(String::new, |d| d.base.clone());
+                self.settings_threshold = self.preferences.scan_threshold_mib.to_string();
                 self.settings_exclusions = self.preferences.additional_exclusions.join(", ");
                 self.status = if self.settings_issue.is_empty() {
                     "点击保存后生效，不会改变已经搬移的文件。".into()
@@ -2931,13 +2945,15 @@ impl DeskVm for Desk {
             DeskCommand::ResetSettings => {
                 self.settings_baseline = "64".into();
                 self.settings_entries = "500000".into();
-                self.status = "已恢复推荐容量，保存位置保持不变；点击保存后生效。".into();
+                self.settings_threshold = settings::DEFAULT_SCAN_THRESHOLD_MIB.to_string();
+                self.status = "已恢复推荐容量与默认扫描阈值，保存位置保持不变；点击保存后生效。".into();
             }
             DeskCommand::SaveSettings => {
                 let user = self.user.clone();
                 let baseline = self.settings_baseline.clone();
                 let entries = self.settings_entries.clone();
                 let directory = self.settings_directory.trim().to_owned();
+                let threshold = self.settings_threshold.clone();
                 let exclusions = self.settings_exclusions.clone();
                 let expected = self.settings_fp;
                 return self.start(move |_, _, _| {
@@ -2954,6 +2970,10 @@ impl DeskVm for Desk {
                             max_entries: entries.trim().parse().map_err(|_| "条目上限须为整数")?,
                         };
                         capacity.validate()?;
+                        let scan_threshold_mib: u64 = threshold
+                            .trim()
+                            .parse()
+                            .map_err(|_| "扫描大目录阈值须为整数")?;
                         let destination = if directory.is_empty() {
                             None
                         } else {
@@ -2965,7 +2985,9 @@ impl DeskVm for Desk {
                             capacity,
                             destination,
                             additional_exclusions,
+                            scan_threshold_mib,
                         };
+                        preferences.validate()?;
                         let file = settings::file(&user);
                         settings::save(&file, &preferences, expected)?;
                         settings::load_snapshot(&file)

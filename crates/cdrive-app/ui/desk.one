@@ -64,6 +64,12 @@
             <Row wrap="true"><Button v-for="disk in target_rows" :key="disk.id" :text="disk.title" :class="disk.choice_class" @click="disk.select" /></Row>
             <Text text="文件夹位置（留空则每次自己选择）" />
             <Input v-model="settings_directory" placeholder="例如 D:\CDriveMigrated" accessible-name="默认迁移目标根目录" :disabled="busy" />
+            <Text text="扫描大目录阈值" class="row-title" />
+            <Text text="扫描搬移候选目录时，仅列出体积达到此阈值的文件夹（默认 500 MiB）。" class="muted" max-lines="3" />
+            <Row wrap="true" align="center">
+              <Text text="最小体积（MiB，1～102400）" grow="1" basis="0" />
+              <Input v-model="settings_threshold" placeholder="500" accessible-name="扫描大目录阈值 MiB" class="settings-number" :disabled="busy" />
+            </Row>
             <Text text="搬移后先保留 C 盘原文件。确认软件运行正常后，在“搬移记录”中清理旧备份，才会释放这部分空间。" class="muted" max-lines="4" />
             <Button class="text-action" :text="advanced_label" @click="toggle_advanced" />
             <Column v-if="advanced_settings" class="advanced-form">

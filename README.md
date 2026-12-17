@@ -8,11 +8,11 @@
 
 ---
 
-## v2.0.2 桌面版快速上手
+## v2.0.3 桌面版快速上手
 
 ### 下载与运行
 
-1. 前往 [Releases](https://github.com/GM-HaoPeng/win-cdrive-migrator/releases) 下载 `win-cdrive-migrator-2.0.2-windows-x64.zip`。
+1. 前往 [Releases](https://github.com/GM-HaoPeng/win-cdrive-migrator/releases) 下载 `win-cdrive-migrator-2.0.3-windows-x64.zip`。
 2. **完整解压**压缩包到任意目录（请确保 `win-cdrive-migrator.exe` 与同目录的 `oneui.dll` 在一起，不要只拷贝 `.exe`）。
 3. 双击 `win-cdrive-migrator.exe` 启动。
 
@@ -36,7 +36,7 @@
   - 全程基于目录身份（卷序列号 + FileID）与祖先目录句柄固定，防止重解析点穿透与并发改名。
   - 在尚未进入发布阶段的普通失败或取消时自动安全回滚；若已进入发布阶段或遇到冲突/异常，保留全部副本并由“中断处理”页核对恢复，绝不用旧备份覆盖新数据。
 - **多路并发扫描与磁盘介质识别**：
-  - 复用 Windows 枚举元数据并默认多路并发扫描用户根目录、`AppData\Local`、`AppData\Roaming` 下的大目录（默认阈值 500 MiB）。
+  - 复用 Windows 枚举元数据并默认多路并发扫描用户根目录、`AppData\Local`、`AppData\Roaming` 下的大目录（默认阈值 500 MiB，可在“设置”中自定义 1～102400 MiB）。
   - 自动识别本机固定 NTFS 目标盘并标注 **SSD / HDD / 混合介质** 与可用空间；可在“设置”中保存默认目标位置与基线容量上限（默认 64 MiB 基线 / 50 万条目）。
 - **旧备份安全清理与历史 BAT 兼容还原**：
   - 搬移后默认保留 `*.__migrating_bak` 原始备份；打开软件确认运行正常后，在“搬移记录”中可分步、可中断续跑地清理旧备份释放 C 盘空间，或移除过时账本记录。
@@ -60,7 +60,7 @@ powershell -NoProfile -File scripts/build-m1.ps1 -Action Fmt
 powershell -NoProfile -File scripts/build-m1.ps1 -Action Clippy
 powershell -NoProfile -File scripts/build-m1.ps1 -Action Test
 
-# 打包便携 Release（输出 artifacts/win-cdrive-migrator-2.0.2-windows-x64.zip）
+# 打包便携 Release（输出 artifacts/win-cdrive-migrator-2.0.3-windows-x64.zip）
 powershell -NoProfile -File scripts/build-m1.ps1 -Action Package
 ```
 
@@ -112,7 +112,7 @@ powershell -NoProfile -File scripts/build-m1.ps1 -Action Package
 日常搬移、还原、旧备份清理和用户缓存清理**不需要**，直接双击即可。仅当你需要清理 `C:\Windows\Temp`、`C:\Windows\Minidump`、`SoftwareDistribution\Download` 等系统级缓存时，才需用同一登录账户右键“以管理员身份运行”。
 
 **Q3：为什么双击 `win-cdrive-migrator.exe` 提示缺少 `oneui.dll`？**  
-请解压完整的 `win-cdrive-migrator-2.0.2-windows-x64.zip`，保持 `win-cdrive-migrator.exe` 与 `oneui.dll` 在同一目录下。
+请解压完整的 `win-cdrive-migrator-2.0.3-windows-x64.zip`，保持 `win-cdrive-migrator.exe` 与 `oneui.dll` 在同一目录下。
 
 **Q4：迁移后软件自动更新会有影响吗？**  
 绝大多数情况下完全透明。极少数安装器若采用“删除整个目录再重建”的方式覆盖升级，会把 C 盘联接替换成实体目录（目标盘旧数据不会丢），在“搬移记录”核对或还原时会明确提示，不会误覆盖。

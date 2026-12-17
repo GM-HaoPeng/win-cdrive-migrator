@@ -13,6 +13,12 @@ use std::{
 };
 pub const MIB: usize = 1024 * 1024;
 pub const MAX_MARKER_BYTES: usize = 136 * MIB;
+pub const DEFAULT_SCAN_THRESHOLD_MIB: u64 = 500;
+pub const MIN_SCAN_THRESHOLD_MIB: u64 = 1;
+pub const MAX_SCAN_THRESHOLD_MIB: u64 = 102_400;
+fn default_scan_threshold_mib() -> u64 {
+    DEFAULT_SCAN_THRESHOLD_MIB
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Capacity {
@@ -89,6 +95,8 @@ pub struct Settings {
     pub destination: Option<Destination>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub additional_exclusions: Vec<String>,
+    #[serde(default = "default_scan_threshold_mib")]
+    pub scan_threshold_mib: u64,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -97,6 +105,7 @@ impl Default for Settings {
             capacity: Capacity::default(),
             destination: None,
             additional_exclusions: Vec::new(),
+            scan_threshold_mib: DEFAULT_SCAN_THRESHOLD_MIB,
         }
     }
 }
@@ -137,11 +146,17 @@ fn validate_exclusion(pattern: &str) -> Result<()> {
     Ok(())
 }
 impl Settings {
+    pub fn scan_threshold_bytes(&self) -> u64 {
+        self.scan_threshold_mib.saturating_mul(MIB as u64)
+    }
     pub fn validate(&self) -> Result<()> {
         if self.version != 1 {
             return Err("设置版本不受支持，原文件保留".into());
         }
         self.capacity.validate()?;
+        if !(MIN_SCAN_THRESHOLD_MIB..=MAX_SCAN_THRESHOLD_MIB).contains(&self.scan_threshold_mib) {
+            return Err("扫描大目录阈值须为 1～102400 MiB".into());
+        }
         if self.additional_exclusions.len() > 64 {
             return Err("额外排除规则最多支持 64 项".into());
         }
@@ -320,8 +335,20 @@ mod tests {
         .unwrap();
         let (mut loaded, fp) = load_snapshot(&file).unwrap();
         assert!(loaded.additional_exclusions.is_empty());
+        assert_eq!(loaded.scan_threshold_mib, DEFAULT_SCAN_THRESHOLD_MIB);
+        assert_eq!(
+            loaded.scan_threshold_bytes(),
+            DEFAULT_SCAN_THRESHOLD_MIB * MIB as u64
+        );
+        loaded.scan_threshold_mib = 0;
+        assert!(loaded.validate().is_err());
+        loaded.scan_threshold_mib = MAX_SCAN_THRESHOLD_MIB + 1;
+        assert!(loaded.validate().is_err());
+        loaded.scan_threshold_mib = 100;
         loaded.additional_exclusions = parsed.clone();
         save(&file, &loaded, fp).unwrap();
-        assert_eq!(load(&file).unwrap().additional_exclusions, parsed);
+        let reloaded = load(&file).unwrap();
+        assert_eq!(reloaded.additional_exclusions, parsed);
+        assert_eq!(reloaded.scan_threshold_mib, 100);
     }
 }

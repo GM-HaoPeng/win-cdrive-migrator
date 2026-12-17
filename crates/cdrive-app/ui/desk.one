@@ -9,6 +9,7 @@
         <Button :class="junk_nav_class" @click="show_junk">垃圾清理</Button>
         <Button :class="recovery_nav_class" @click="show_recovery">中断处理</Button>
         <Button :class="settings_nav_class" @click="show_settings">设置</Button>
+        <Button :class="about_nav_class" @click="show_about">关于</Button>
         <Text v-if="developer_tools" text="开发工具" class="nav-caption" />
         <Button v-if="developer_tools" :class="lab_nav_class" @click="show_lab">测试实验室</Button>
         <Column class="sidebar-spacer" grow="1" basis="0" />
@@ -91,6 +92,19 @@
           <Button variant="primary" @click="save_settings">保存设置</Button>
           <Button v-if="advanced_settings" class="secondary" @click="reset_settings">恢复推荐容量</Button>
         </Row>
+        <Scroll v-if="about_page" grow="1" basis="0" content-height="620" class="settings-scroll">
+          <Column class="settings-form">
+            <Text text="CDrive Migrator · C 盘瘦身" class="row-title" />
+            <Text :text="app_version" class="row-meta" />
+            <Text text="基于原生 NTFS 目录联接（Junction）、写前日志事务引擎与完整元数据核验，优先保障数据安全与可逆性。" class="muted" max-lines="4" />
+            <Row wrap="true" align="center">
+              <Button class="secondary" @click="open_repo">打开 GitHub 开源仓库</Button>
+            </Row>
+            <Text text="支持与赞赏" class="row-title" />
+            <Text text="如果这个工具帮你安全释放了 C 盘空间，欢迎微信扫码给南河畔赞赏，请作者喝杯咖啡：" class="muted" max-lines="3" />
+            <MountPoint name="sponsor_qr" class="sponsor-qr" />
+          </Column>
+        </Scroll>
         <Row v-if="real_review" wrap="true">
           <Button variant="primary" :text="real_confirm_label" @click="confirm_real" />
           <Button v-if="has_locking_processes" class="destructive" :text="kill_processes_label" @click="kill_locking_processes" />
@@ -195,6 +209,7 @@ Column.settings-form { padding: 16px; gap: 16px; background-color: var(--surface
 Column.advanced-form { gap: 16px; }
 Input.settings-number { width: 120px; }
 Scroll.settings-scroll { flex-grow: 1; flex-basis: 0px; }
+MountPoint.sponsor-qr { width: 260px; height: 260px; }
 Column.empty-state { flex-grow: 1; flex-basis: 0px; padding: var(--empty-padding); gap: var(--empty-gap); background-color: var(--surface); border-radius: 14px; }
 VirtualTemplateList.directory-list { flex-grow: 1; flex-basis: 0px; }
 Text.empty-kicker { color: var(--accent-text); font-size: 12px; font-weight: 600; }

@@ -8,11 +8,11 @@
 
 ---
 
-## v2.0.1 桌面版快速上手
+## v2.0.2 桌面版快速上手
 
 ### 下载与运行
 
-1. 前往 [Releases](https://github.com/GM-HaoPeng/win-cdrive-migrator/releases) 下载 `win-cdrive-migrator-2.0.1-windows-x64.zip`。
+1. 前往 [Releases](https://github.com/GM-HaoPeng/win-cdrive-migrator/releases) 下载 `win-cdrive-migrator-2.0.2-windows-x64.zip`。
 2. **完整解压**压缩包到任意目录（请确保 `win-cdrive-migrator.exe` 与同目录的 `oneui.dll` 在一起，不要只拷贝 `.exe`）。
 3. 双击 `win-cdrive-migrator.exe` 启动。
 
@@ -60,7 +60,7 @@ powershell -NoProfile -File scripts/build-m1.ps1 -Action Fmt
 powershell -NoProfile -File scripts/build-m1.ps1 -Action Clippy
 powershell -NoProfile -File scripts/build-m1.ps1 -Action Test
 
-# 打包便携 Release（输出 artifacts/win-cdrive-migrator-2.0.1-windows-x64.zip）
+# 打包便携 Release（输出 artifacts/win-cdrive-migrator-2.0.2-windows-x64.zip）
 powershell -NoProfile -File scripts/build-m1.ps1 -Action Package
 ```
 
@@ -112,7 +112,7 @@ powershell -NoProfile -File scripts/build-m1.ps1 -Action Package
 日常搬移、还原、旧备份清理和用户缓存清理**不需要**，直接双击即可。仅当你需要清理 `C:\Windows\Temp`、`C:\Windows\Minidump`、`SoftwareDistribution\Download` 等系统级缓存时，才需用同一登录账户右键“以管理员身份运行”。
 
 **Q3：为什么双击 `win-cdrive-migrator.exe` 提示缺少 `oneui.dll`？**  
-请解压完整的 `win-cdrive-migrator-2.0.1-windows-x64.zip`，保持 `win-cdrive-migrator.exe` 与 `oneui.dll` 在同一目录下。
+请解压完整的 `win-cdrive-migrator-2.0.2-windows-x64.zip`，保持 `win-cdrive-migrator.exe` 与 `oneui.dll` 在同一目录下。
 
 **Q4：迁移后软件自动更新会有影响吗？**  
 绝大多数情况下完全透明。极少数安装器若采用“删除整个目录再重建”的方式覆盖升级，会把 C 盘联接替换成实体目录（目标盘旧数据不会丢），在“搬移记录”核对或还原时会明确提示，不会误覆盖。

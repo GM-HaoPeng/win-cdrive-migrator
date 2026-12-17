@@ -13,9 +13,11 @@ mod page {
 }
 use oneui::{
     view::{View, ViewMount},
-    Window, WindowOptions,
+    Color, ImageContentAlignment, ImageContentMode, ImageView, Panel, Window, WindowOptions,
 };
 use std::{cell::RefCell, rc::Rc};
+const SPONSOR_QR_SIZE: u32 = 320;
+const SPONSOR_QR_RGB: &[u8] = include_bytes!("../../assets/sponsor-qr.rgb");
 fn main() {
     if let Err(e) = run() {
         eprintln!("启动失败：{e}");
@@ -100,8 +102,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     {
         vm.borrow_mut().set_focus_source(source.clone());
     }
-    let view = View::instantiate(&mount, page::spec(), vm.clone())
-        .map_err(|e| format!("view: {e}; {:?}", oneui::last_native_error()))?;
+    let view = Rc::new(
+        View::instantiate(&mount, page::spec(), vm.clone())
+            .map_err(|e| format!("view: {e}; {:?}", oneui::last_native_error()))?,
+    );
+    let sponsor_qr_slot: Rc<RefCell<Option<(Panel, ImageView)>>> = Rc::new(RefCell::new(None));
     let weak = Rc::downgrade(&vm);
     let close = dispatcher.clone();
     let (signal, subscription) = dispatcher
@@ -125,6 +130,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let _ = post.dispatch_local(move || {
             if let Some(vm) = weak.upgrade() {
                 let _ = vm.borrow_mut().select(&id);
+            }
+        });
+    }));
+    let qr_view = Rc::downgrade(&view);
+    let qr_slot = sponsor_qr_slot.clone();
+    let qr_post = dispatcher.clone();
+    vm.borrow_mut().on_about_shown = Some(Rc::new(move || {
+        let qr_view = qr_view.clone();
+        let qr_slot = qr_slot.clone();
+        let _ = qr_post.dispatch_local(move || {
+            let Some(view) = qr_view.upgrade() else {
+                return;
+            };
+            match mount_sponsor_qr(&view) {
+                Ok(mounted) => *qr_slot.borrow_mut() = Some(mounted),
+                Err(e) => eprintln!("sponsor_qr: {e}"),
             }
         });
     }));
@@ -162,11 +183,32 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         worker.join().map_err(|_| "worker panic")?;
     }
     drop(subscription);
+    *sponsor_qr_slot.borrow_mut() = None;
     drop(view);
     if exit != 0 {
         return Err(format!("window exit: {exit}").into());
     }
     Ok(())
+}
+fn mount_sponsor_qr(view: &View) -> Result<(Panel, ImageView), String> {
+    let panel = view
+        .mount_point("sponsor_qr")
+        .map_err(|e| format!("mount_point: {e}"))?;
+    panel.set_background(Color::rgba(0, 0, 0, 0));
+    panel.set_border(Color::rgba(0, 0, 0, 0), 0.0);
+    let image = ImageView::new().map_err(|e| format!("image_view: {e:?}"))?;
+    let mut rgba = Vec::with_capacity((SPONSOR_QR_SIZE * SPONSOR_QR_SIZE * 4) as usize);
+    for &[r, g, b] in SPONSOR_QR_RGB.as_chunks::<3>().0 {
+        rgba.extend_from_slice(&[r, g, b, 255]);
+    }
+    image
+        .set_rgba(&rgba, SPONSOR_QR_SIZE, SPONSOR_QR_SIZE)
+        .map_err(|e| format!("set_rgba: {e:?}"))?;
+    image.set_content_mode(ImageContentMode::Contain);
+    image.set_content_alignment(ImageContentAlignment::Center, ImageContentAlignment::Center);
+    image.set_corner_radius(12.0);
+    panel.set_content(image.as_widget());
+    Ok((panel, image))
 }
 
 // preview.7 lays out a declarative root at its natural height. Supply the

@@ -110,6 +110,7 @@ enum Payload {
 enum Page {
     Scan,
     Settings,
+    About,
     Records,
     Details,
     Lab,
@@ -242,6 +243,7 @@ pub struct Desk {
     cancel_flag: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     pub selection: Option<Rc<dyn Fn(String)>>,
+    pub on_about_shown: Option<Rc<dyn Fn()>>,
     sender: Option<Arc<dyn Fn(Message) + Send + Sync>>,
     lab_path: String,
     lab_valid: bool,
@@ -362,6 +364,7 @@ impl Desk {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             worker: None,
             selection: None,
+            on_about_shown: None,
             sender: None,
             lab_path: String::new(),
             lab_valid: false,
@@ -435,6 +438,8 @@ impl Desk {
                 page::SCAN_NAV_CLASS,
                 page::SETTINGS_NAV_CLASS,
                 page::SETTINGS_PAGE,
+                page::ABOUT_NAV_CLASS,
+                page::ABOUT_PAGE,
                 page::SETTINGS_BASELINE,
                 page::SETTINGS_ENTRIES,
                 page::SETTINGS_DIRECTORY,
@@ -2091,6 +2096,13 @@ impl DeskVm for Desk {
             "nav"
         }
     }
+    fn about_nav_class(&self) -> &str {
+        if self.nav_context == Page::About {
+            "nav nav-active"
+        } else {
+            "nav"
+        }
+    }
     fn records_nav_class(&self) -> &str {
         if self.nav_context == Page::Records {
             "nav nav-active"
@@ -2164,6 +2176,9 @@ impl DeskVm for Desk {
     }
     fn settings_page(&self) -> bool {
         self.page == Page::Settings
+    }
+    fn about_page(&self) -> bool {
+        self.page == Page::About
     }
     fn settings_baseline(&self) -> &str {
         &self.settings_baseline
@@ -2886,6 +2901,25 @@ impl DeskVm for Desk {
                         self.settings_issue
                     )
                 };
+            }
+            DeskCommand::ShowAbout => {
+                self.pending_real = None;
+                self.restore_record = None;
+                self.page = Page::About;
+                self.nav_context = Page::About;
+                self.heading = "关于 C 盘瘦身".into();
+                self.summary =
+                    "零撕裂、可逆、可恢复的 Windows C 盘大目录迁移与安全清理工具。".into();
+                self.status = "开源协议：MIT License · 感谢使用与支持。".into();
+                if let Some(cb) = &self.on_about_shown {
+                    cb();
+                }
+            }
+            DeskCommand::OpenRepo => {
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg("https://github.com/GM-HaoPeng/win-cdrive-migrator")
+                    .spawn();
+                self.status = "已在浏览器中打开 GitHub 开源仓库。".into();
             }
             DeskCommand::UseCurrentTarget => {
                 if let Some(base) = &self.target_base {

@@ -629,6 +629,27 @@ pub fn volume(value: &str) -> Result<Volume> {
         })
     }
 }
+pub fn disk_space(value: &str) -> Result<(u64, u64)> {
+    let value = path::normalize(value)?;
+    let mut root = vec![0; 32768];
+    let mut available = 0u64;
+    let mut total = 0u64;
+    unsafe {
+        if GetVolumePathNameW(wide(&value).as_ptr(), root.as_mut_ptr(), root.len() as u32) == 0 {
+            return Err(os_error("卷路径不可用"));
+        }
+        if GetDiskFreeSpaceExW(
+            root.as_ptr(),
+            &mut available,
+            &mut total,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return Err(os_error("磁盘空间不可读"));
+        }
+    }
+    Ok((total, available))
+}
 pub fn volumes() -> Vec<Result<Volume>> {
     let mask = unsafe { GetLogicalDrives() };
     if mask == 0 {

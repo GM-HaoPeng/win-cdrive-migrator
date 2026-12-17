@@ -23,6 +23,7 @@
         <Text :text="summary" class="summary" max-lines="3" :tooltip="summary" />
         <Row class="toolbar" wrap="true" align="center">
           <Button v-if="can_go_back" class="text-action" :text="back_label" @click="back" />
+          <Button v-if="can_check_records" class="secondary" @click="check_records_health">检查记录状态</Button>
           <Button v-if="can_restore_real" class="destructive" @click="request_restore_real">搬回 C 盘…</Button>
           <Button v-if="can_check_backup" class="secondary" @click="request_clean_backup">清理旧备份，释放空间…</Button>
           <Button v-if="can_remove_record" class="text-action" :text="record_more_label" @click="toggle_record_more" />
@@ -49,6 +50,14 @@
           <Row wrap="true">
             <Button class="destructive" @click="confirm_junk">删除已确认的文件</Button>
           </Row>
+        </Column>
+        <Column v-if="show_overview" class="overview-card">
+          <Row align="center" wrap="true">
+            <Text :text="cdrive_summary" grow="1" basis="0" class="progress-title" max-lines="1" />
+            <Button v-if="has_retained_backups" class="text-action" @click="show_records">去清理旧备份</Button>
+          </Row>
+          <Progress :value="cdrive_used_ratio" />
+          <Text :text="migration_overview" max-lines="2" class="row-meta" />
         </Column>
         <Row v-if="scan_page" class="target-strip" wrap="true">
           <Text text="搬到" class="muted" />
@@ -105,7 +114,10 @@
             <Text text="基于原生 NTFS 目录联接（Junction）、写前日志事务引擎与完整元数据核验，优先保障数据安全与可逆性。" class="muted" max-lines="4" />
             <Row wrap="true" align="center">
               <Button class="secondary" @click="open_repo">打开 GitHub 开源仓库</Button>
+              <Button class="secondary" @click="check_update">检查更新</Button>
+              <Button v-if="has_update" variant="primary" @click="open_release_page">前往下载新版本</Button>
             </Row>
+            <Text :text="update_status" max-lines="3" class="row-meta" />
             <Text text="支持与赞赏" class="row-title" />
             <Text text="如果这个工具帮你安全释放了 C 盘空间，欢迎微信扫码给南河畔赞赏，请作者喝杯咖啡：" class="muted" max-lines="3" />
             <MountPoint name="sponsor_qr" class="sponsor-qr" />
@@ -122,8 +134,10 @@
           <Checkbox :text="cleanup_ack_label" v-model="cleanup_ack" class="directory-check" />
           <Button class="destructive" :text="cleanup_confirm_label" @click="confirm_cleanup" />
         </Column>
-        <Row v-if="scan_has_results" class="selection-bar" wrap="true">
-          <Text :text="selection_summary" grow="1" basis="0" class="selection-count" />
+        <Row v-if="scan_has_results" class="selection-bar" wrap="true" align="center">
+          <SearchInput v-model="scan_filter" placeholder="按名称或路径筛选文件夹…" class="scan-filter" grow="1" basis="0" />
+          <Button class="text-action" :text="scan_sort_label" @click="toggle_scan_sort" />
+          <Text :text="selection_summary" class="selection-count" />
           <Button class="text-action" @click="select_all">全选</Button>
           <Button class="text-action" @click="clear_selection">清空</Button>
         </Row>
@@ -168,16 +182,24 @@
             <Column class="row-end">
               <Text v-if="row.has_badge" :text="row.badge" class="row-size" />
               <Button v-if="row.actionable" :text="row.action_label" class="secondary" @click="row.select" />
+              <Button v-if="row.openable" text="打开位置" class="text-action" @click="row.open_folder" />
             </Column>
           </Row>
         </VirtualTemplateList>
-        <Scroll v-if="record_details" grow="1" basis="0" content-height="540" class="settings-scroll">
+        <Scroll v-if="record_details" grow="1" basis="0" content-height="600" class="settings-scroll">
           <Column class="settings-form">
             <Text :text="record_name" class="row-title" />
             <Text :text="record_guidance" max-lines="5" class="muted" />
-            <Text text="原来的位置" class="row-title" />
+            <Text v-if="has_record_health" :text="record_health_summary" max-lines="4" class="backup-note" />
+            <Row align="center" wrap="true">
+              <Text text="原来的位置" class="row-title" grow="1" basis="0" />
+              <Button class="text-action" @click="open_record_source">打开文件夹</Button>
+            </Row>
             <Text :text="record_source" max-lines="3" :tooltip="record_source" />
-            <Text text="记录中的搬移位置" class="row-title" />
+            <Row align="center" wrap="true">
+              <Text text="记录中的搬移位置" class="row-title" grow="1" basis="0" />
+              <Button class="text-action" @click="open_record_destination">打开文件夹</Button>
+            </Row>
             <Text :text="record_destination" max-lines="3" :tooltip="record_destination" />
             <Text text="旧备份" class="row-title" />
             <Text :text="record_backup" max-lines="4" :tooltip="record_backup" />
@@ -233,6 +255,8 @@ TextArea.details { color: var(--ink); background-color: var(--surface); border-w
 Column.status-area { padding: 10px 12px; background-color: var(--sidebar); border-radius: 10px; }
 Text.status { color: var(--muted); font-size: 12px; }
 Column.progress-card { padding: 14px 16px; gap: 8px; background-color: var(--surface); border-width: 1px; border-color: var(--edge); border-radius: 12px; }
+Column.overview-card { padding: 12px 16px; gap: 6px; background-color: var(--surface); border-width: 1px; border-color: var(--edge); border-radius: 12px; }
+SearchInput.scan-filter { min-width: 180px; }
 Text.progress-title { font-size: 13px; font-weight: 600; color: var(--ink); }
 Text.progress-percent { font-size: 13px; font-weight: 600; color: var(--accent-text); }
 </style>

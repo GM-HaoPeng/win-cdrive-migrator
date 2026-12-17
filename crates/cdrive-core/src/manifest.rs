@@ -329,3 +329,115 @@ impl Store {
         Ok(backup)
     }
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordHealth {
+    Healthy,
+    BackupRetained,
+    RestoredBackupRetained,
+    TargetMissing,
+    LinkTargetChanged(String),
+    LinkReplaced,
+    SourceMissing,
+    InvalidRecord,
+}
+
+impl RecordHealth {
+    pub fn badge(&self) -> &'static str {
+        match self {
+            Self::Healthy => "正常",
+            Self::BackupRetained => "待清理旧备份",
+            Self::RestoredBackupRetained => "已搬回 · 待清理旧备份",
+            Self::TargetMissing => "目标缺失",
+            Self::LinkTargetChanged(_) => "联接已变更",
+            Self::LinkReplaced => "联接被覆盖",
+            Self::SourceMissing => "原位置缺失",
+            Self::InvalidRecord => "记录异常",
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Healthy => "核检正常：C 盘联接指向正确，目标目录完好，旧备份已清理。".into(),
+            Self::BackupRetained => {
+                "核检正常：联接与目标目录完好，旧备份仍保留在 C 盘，确认软件正常后可清理释放空间。"
+                    .into()
+            }
+            Self::RestoredBackupRetained => {
+                "已搬回 C 盘，但旧备份仍保留在磁盘上，确认软件正常后可清理释放空间。".into()
+            }
+            Self::TargetMissing => {
+                "异常：C 盘联接存在，但目标目录不存在或目标磁盘未挂载。".into()
+            }
+            Self::LinkTargetChanged(actual) => {
+                format!("异常：C 盘联接已指向其他位置（{actual}），与账本记录不一致。")
+            }
+            Self::LinkReplaced => {
+                "异常：C 盘原位置现在是普通目录（非联接），可能被软件更新覆盖。".into()
+            }
+            Self::SourceMissing => "异常：C 盘原位置已不存在，可能已被手动移动或删除。".into(),
+            Self::InvalidRecord => "异常：账本记录缺少有效的源路径或目标路径。".into(),
+        }
+    }
+
+    pub fn is_issue(&self) -> bool {
+        matches!(
+            self,
+            Self::TargetMissing
+                | Self::LinkTargetChanged(_)
+                | Self::LinkReplaced
+                | Self::SourceMissing
+                | Self::InvalidRecord
+        )
+    }
+}
+
+/// Pure read-only health inspection for a single migration record.
+pub fn inspect_record_health(record: &MigrationRecord, retained_only: bool) -> RecordHealth {
+    let bak = record.text("BakPath");
+    let bak_exists = !bak.is_empty()
+        && record.text("BackupState") != "deleted"
+        && path::normalize(bak)
+            .ok()
+            .is_some_and(|p| fs::symlink_metadata(path::extended(Path::new(&p))).is_ok());
+
+    if retained_only {
+        return if bak_exists {
+            RecordHealth::RestoredBackupRetained
+        } else {
+            RecordHealth::Healthy
+        };
+    }
+
+    let Ok(src) = path::normalize(record.text("SrcPath")) else {
+        return RecordHealth::InvalidRecord;
+    };
+    let Ok(dst) = path::normalize(record.text("DstPath")) else {
+        return RecordHealth::InvalidRecord;
+    };
+    let src_ext = path::extended(Path::new(&src));
+    let Ok(meta) = fs::symlink_metadata(&src_ext) else {
+        return RecordHealth::SourceMissing;
+    };
+    let is_reparse = meta.file_type().is_symlink() || crate::native::junction_target(Path::new(&src)).is_ok();
+    if !is_reparse {
+        return RecordHealth::LinkReplaced;
+    }
+    let Ok(actual_target) = crate::native::junction_target(Path::new(&src)) else {
+        return RecordHealth::LinkReplaced;
+    };
+    let expected_key = path::key(&dst).ok();
+    let actual_key = path::key(&actual_target).ok();
+    if expected_key.is_none() || expected_key != actual_key {
+        return RecordHealth::LinkTargetChanged(actual_target);
+    }
+    let dst_ext = path::extended(Path::new(&dst));
+    if fs::metadata(&dst_ext).is_err() {
+        return RecordHealth::TargetMissing;
+    }
+    if bak_exists {
+        RecordHealth::BackupRetained
+    } else {
+        RecordHealth::Healthy
+    }
+}

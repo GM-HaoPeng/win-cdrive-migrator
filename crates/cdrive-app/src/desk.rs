@@ -22,6 +22,7 @@ use oneui::{
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
+    os::windows::process::CommandExt,
     path::Path,
     rc::Rc,
     sync::{
@@ -105,6 +106,8 @@ enum Payload {
         cdrive_core::Result<(manifest::MigrationRecord, settings::Capacity, lab::Summary)>,
     ),
     ProcessesKilled(Vec<u32>, Vec<(u32, String)>, Vec<RunningProcess>),
+    RecordsHealth(Vec<(usize, manifest::RecordHealth)>),
+    UpdateChecked(Result<Option<(String, String)>, String>),
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
@@ -142,6 +145,7 @@ pub struct Row {
     footnote: String,
     selected: bool,
     checkable: bool,
+    open_path: Option<String>,
     badge: String,
     action_label: String,
     action: Option<Rc<dyn Fn(String)>>,
@@ -176,6 +180,9 @@ impl DeskRowVm for Row {
     fn actionable(&self) -> bool {
         !self.checkable
     }
+    fn openable(&self) -> bool {
+        self.open_path.is_some()
+    }
     fn badge(&self) -> &str {
         &self.badge
     }
@@ -192,9 +199,18 @@ impl DeskRowVm for Row {
     fn action_label(&self) -> &str {
         &self.action_label
     }
-    fn invoke(&mut self, _: DeskRowCommand, _: &VmContext) -> VmResult {
-        if let Some(action) = &self.action {
-            action(self.id.clone());
+    fn invoke(&mut self, command: DeskRowCommand, _: &VmContext) -> VmResult {
+        match command {
+            DeskRowCommand::Select => {
+                if let Some(action) = &self.action {
+                    action(self.id.clone());
+                }
+            }
+            DeskRowCommand::OpenFolder => {
+                if let Some(path) = &self.open_path {
+                    let _ = open_in_explorer(path);
+                }
+            }
         }
         Ok(())
     }
@@ -217,6 +233,15 @@ pub struct Desk {
     report: Report,
     records: Vec<manifest::MigrationRecord>,
     retained_only: HashSet<String>,
+    record_health: HashMap<usize, manifest::RecordHealth>,
+    scan_filter: String,
+    scan_sort_by_name: bool,
+    cdrive_summary: String,
+    cdrive_used_ratio: f64,
+    migration_overview: String,
+    has_retained_backups: bool,
+    update_status: String,
+    update_url: Option<String>,
     volumes: Vec<Volume>,
     volume_media: HashMap<String, MediaType>,
     target_rows: StableList<Row>,
@@ -351,6 +376,15 @@ impl Desk {
             report: Report::default(),
             records: Vec::new(),
             retained_only: HashSet::new(),
+            record_health: HashMap::new(),
+            scan_filter: String::new(),
+            scan_sort_by_name: false,
+            cdrive_summary: String::new(),
+            cdrive_used_ratio: 0.0,
+            migration_overview: String::new(),
+            has_retained_backups: false,
+            update_status: "点击“检查更新”可查询 GitHub 最新版本。".into(),
+            update_url: None,
             volumes: Vec::new(),
             volume_media: HashMap::new(),
             selected: HashSet::new(),
@@ -407,6 +441,13 @@ impl Desk {
         for cx in &self.contexts {
             for id in [
                 page::SCAN_HAS_RESULTS,
+                page::SCAN_FILTER,
+                page::SCAN_SORT_LABEL,
+                page::SHOW_OVERVIEW,
+                page::CDRIVE_SUMMARY,
+                page::CDRIVE_USED_RATIO,
+                page::MIGRATION_OVERVIEW,
+                page::HAS_RETAINED_BACKUPS,
                 page::SETTINGS_CONTENT_HEIGHT,
                 page::SCAN_START,
                 page::SCAN_GUIDANCE,
@@ -422,6 +463,9 @@ impl Desk {
                 page::RECORD_TIME,
                 page::RECORD_BACKUP,
                 page::RECORD_GUIDANCE,
+                page::HAS_RECORD_HEALTH,
+                page::RECORD_HEALTH_SUMMARY,
+                page::CAN_CHECK_RECORDS,
                 page::CAN_CHECK_BACKUP,
                 page::RECORD_MORE,
                 page::RECORD_MORE_LABEL,
@@ -442,6 +486,8 @@ impl Desk {
                 page::SETTINGS_PAGE,
                 page::ABOUT_NAV_CLASS,
                 page::ABOUT_PAGE,
+                page::UPDATE_STATUS,
+                page::HAS_UPDATE,
                 page::SETTINGS_BASELINE,
                 page::SETTINGS_ENTRIES,
                 page::SETTINGS_DIRECTORY,
@@ -618,6 +664,7 @@ impl Desk {
                     footnote: String::new(),
                     selected,
                     checkable: false,
+                    open_path: None,
                     badge: String::new(),
                     action_label: "选择磁盘".into(),
                     action: self.selection.clone(),
@@ -646,9 +693,15 @@ impl Desk {
         footnote: String,
         badge: String,
     ) -> VmResult {
+        let open_path = if self.page == Page::Scan {
+            Some(subtitle.clone())
+        } else {
+            None
+        };
         let row = Rc::new(RefCell::new(Row {
             selected: self.page == Page::Scan && self.selected.contains(&id),
             checkable: matches!(self.page, Page::Scan | Page::Junk),
+            open_path,
             badge,
             action_label: match self.page {
                 Page::Records => "查看记录",
@@ -668,7 +721,180 @@ impl Desk {
         }
         Ok(())
     }
+    fn current_record_health(&self) -> Option<&manifest::RecordHealth> {
+        let current = self.restore_record.as_ref()?;
+        let index = self.records.iter().position(|r| r == current)?;
+        self.record_health.get(&index)
+    }
+    fn refresh_overview(&mut self) {
+        if let Ok((total, free)) = native::disk_space("C:\\") {
+            let used = total.saturating_sub(free);
+            self.cdrive_used_ratio = if total > 0 {
+                (used as f64 / total as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            self.cdrive_summary = format!(
+                "C 盘已用 {} / {} · 可用 {}",
+                format_size(used),
+                format_size(total),
+                format_size(free)
+            );
+        } else {
+            self.cdrive_summary.clear();
+            self.cdrive_used_ratio = 0.0;
+        }
+        let manifest_path = if let Some(root) = &self.sandbox {
+            Some(Path::new(root).join(".cdrive_migration_manifest.json"))
+        } else {
+            self.user
+                .as_ref()
+                .ok()
+                .map(|u| Path::new(&u.profile).join(".cdrive_migration_manifest.json"))
+        };
+        let (migrated_count, retained_count) = manifest_path
+            .as_deref()
+            .and_then(|p| manifest::load(p).ok())
+            .map(|snap| {
+                let total = snap.records.len();
+                let retained = snap
+                    .records
+                    .iter()
+                    .filter(|r| {
+                        !r.text("BakPath").is_empty() && r.text("BackupState") != "deleted"
+                    })
+                    .count();
+                (total, retained)
+            })
+            .unwrap_or((0, 0));
+        self.has_retained_backups = retained_count > 0;
+        let threshold_mib = self.preferences.scan_threshold_mib;
+        self.migration_overview = if migrated_count == 0 {
+            format!("尚未搬移任何文件夹 · 当前扫描阈值 {threshold_mib} MiB")
+        } else if retained_count > 0 {
+            format!(
+                "已搬移 {migrated_count} 个文件夹 · 其中 {retained_count} 项旧备份待清理 · 当前扫描阈值 {threshold_mib} MiB"
+            )
+        } else {
+            format!(
+                "已搬移 {migrated_count} 个文件夹 · 旧备份均已清理 · 当前扫描阈值 {threshold_mib} MiB"
+            )
+        };
+    }
+    fn scan_row_footnote(c: &scanner::Candidate) -> String {
+        let hint = directory_hint(&c.name)
+            .map(|h| format!(" · {h}"))
+            .unwrap_or_default();
+        format!(
+            "{} · {} 个文件 · {} 个目录{}{}{}",
+            c.kind.label(),
+            c.stats.files,
+            c.stats.directories,
+            if c.stats.links > 0 {
+                format!(" · {} 个链接", c.stats.links)
+            } else {
+                String::new()
+            },
+            if c.stats.errors > 0 {
+                format!(" · {} 个读取错误", c.stats.errors)
+            } else {
+                String::new()
+            },
+            hint
+        )
+    }
+    fn filtered_sorted_candidates(&self) -> Vec<scanner::Candidate> {
+        let needle = self.scan_filter.trim().to_lowercase();
+        let mut candidates: Vec<_> = self
+            .report
+            .candidates
+            .iter()
+            .filter(|c| {
+                needle.is_empty()
+                    || c.name.to_lowercase().contains(&needle)
+                    || friendly_name(&c.name).to_lowercase().contains(&needle)
+                    || c.source.to_lowercase().contains(&needle)
+            })
+            .cloned()
+            .collect();
+        if self.scan_sort_by_name {
+            candidates.sort_by(|a, b| {
+                friendly_name(&a.name)
+                    .to_lowercase()
+                    .cmp(&friendly_name(&b.name).to_lowercase())
+                    .then_with(|| b.stats.bytes.cmp(&a.stats.bytes))
+            });
+        } else {
+            candidates.sort_by(|a, b| {
+                b.stats
+                    .bytes
+                    .cmp(&a.stats.bytes)
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+        }
+        candidates
+    }
+    fn rebuild_scan_rows(&mut self) -> VmResult {
+        self.reset_rows()?;
+        self.update_selection_summary();
+        let candidates = self.filtered_sorted_candidates();
+        for c in &candidates {
+            let id = path::key(&c.source).unwrap_or_else(|_| c.source.clone());
+            self.row(
+                id,
+                friendly_name(&c.name).into(),
+                c.source.clone(),
+                Self::scan_row_footnote(c),
+                format_size(c.stats.bytes),
+            )?;
+        }
+        Ok(())
+    }
+    fn rebuild_record_rows(&mut self) -> VmResult {
+        self.reset_rows()?;
+        let records = self.records.clone();
+        for (i, r) in records.iter().enumerate() {
+            let health = self.record_health.get(&i).cloned();
+            let footnote = if let Some(h) = &health {
+                format!(
+                    "搬移时间：{} · 旧备份：{} · {}",
+                    r.text("MigratedAt"),
+                    backup_label(r.text("BackupState")),
+                    h.summary()
+                )
+            } else {
+                format!(
+                    "搬移时间：{} · 旧备份：{}{}",
+                    r.text("MigratedAt"),
+                    backup_label(r.text("BackupState")),
+                    if r.known_states() {
+                        ""
+                    } else {
+                        " · 未知状态，仅供核对"
+                    }
+                )
+            };
+            let badge = if let Some(h) = &health {
+                h.badge().into()
+            } else if self.retained_only.contains(r.text("RustOperationId")) {
+                "已还原 · 旧备份".into()
+            } else {
+                String::new()
+            };
+            self.row(
+                format!("record/{i}"),
+                friendly_name(r.text("Name")).into(),
+                format!("{} → {}", r.text("SrcPath"), r.text("DstPath")),
+                footnote,
+                badge,
+            )?;
+        }
+        Ok(())
+    }
     fn sync_scan(&mut self) -> VmResult {
+        if !self.scan_filter.trim().is_empty() || self.scan_sort_by_name {
+            return self.rebuild_scan_rows();
+        }
         self.update_selection_summary();
         let candidates = self.report.candidates.clone();
         for c in &candidates {
@@ -680,22 +906,7 @@ impl Desk {
                 id,
                 friendly_name(&c.name).into(),
                 c.source.clone(),
-                format!(
-                    "{} · {} 个文件 · {} 个目录{}{}",
-                    c.kind.label(),
-                    c.stats.files,
-                    c.stats.directories,
-                    if c.stats.links > 0 {
-                        format!(" · {} 个链接", c.stats.links)
-                    } else {
-                        String::new()
-                    },
-                    if c.stats.errors > 0 {
-                        format!(" · {} 个读取错误", c.stats.errors)
-                    } else {
-                        String::new()
-                    }
-                ),
+                Self::scan_row_footnote(c),
                 format_size(c.stats.bytes),
             )?;
         }
@@ -906,6 +1117,7 @@ impl Desk {
                 self.page = Page::Details;
                 self.real_work = false;
                 self.junk_snapshot = None;
+                self.refresh_overview();
                 self.junk_selected.clear();
                 self.junk_plan = None;
                 self.heading = "垃圾清理结果".into();
@@ -1060,6 +1272,7 @@ impl Desk {
                     }
                 }
                 self.update_targets()?;
+                self.refresh_overview();
                 if !self.settings_issue.is_empty() {
                     self.status = format!(
                         "设置需要处理：{}。请打开设置检查并保存。",
@@ -1096,6 +1309,7 @@ impl Desk {
                     self.settings_threshold = self.preferences.scan_threshold_mib.to_string();
                     self.settings_exclusions = self.preferences.additional_exclusions.join(", ");
                     self.update_targets()?;
+                    self.refresh_overview();
                     self.status = format!(
                         "已保存：单份基线 {} MiB，事务状态 {} MiB，最多 {} 条目，额外排除 {} 项。旧事务继续使用其原有容量。",
                         self.preferences.capacity.baseline_mib,
@@ -1108,6 +1322,7 @@ impl Desk {
             },
             Payload::Records(result) => {
                 self.reset_rows()?;
+                self.record_health.clear();
                 match result {
                     Ok(listing) => {
                         self.records = listing.snapshot.records;
@@ -1122,29 +1337,8 @@ impl Desk {
                                 self.records.push(record);
                             }
                         }
-                        let records = self.records.clone();
-                        for (i, r) in records.iter().enumerate() {
-                            self.row(
-                                format!("record/{i}"),
-                                friendly_name(r.text("Name")).into(),
-                                format!("{} → {}", r.text("SrcPath"), r.text("DstPath")),
-                                format!(
-                                    "搬移时间：{} · 旧备份：{}{}",
-                                    r.text("MigratedAt"),
-                                    backup_label(r.text("BackupState")),
-                                    if r.known_states() {
-                                        ""
-                                    } else {
-                                        " · 未知状态，仅供核对"
-                                    }
-                                ),
-                                if self.retained_only.contains(r.text("RustOperationId")) {
-                                    "已还原 · 旧备份".into()
-                                } else {
-                                    String::new()
-                                },
-                            )?;
-                        }
+                        self.rebuild_record_rows()?;
+                        let records = &self.records;
                         self.summary = if records.is_empty() {
                             "暂无搬移记录".into()
                         } else {
@@ -1169,7 +1363,55 @@ impl Desk {
                         self.status = e;
                     }
                 }
+                self.refresh_overview();
             }
+            Payload::RecordsHealth(results) => {
+                self.record_health.clear();
+                let mut ok_count = 0usize;
+                let mut backup_count = 0usize;
+                let mut issue_count = 0usize;
+                for (index, health) in results {
+                    if health.is_issue() {
+                        issue_count += 1;
+                    } else if matches!(
+                        health,
+                        manifest::RecordHealth::BackupRetained
+                            | manifest::RecordHealth::RestoredBackupRetained
+                    ) {
+                        backup_count += 1;
+                    } else {
+                        ok_count += 1;
+                    }
+                    self.record_health.insert(index, health);
+                }
+                if self.page == Page::Records {
+                    self.rebuild_record_rows()?;
+                }
+                self.status = format!(
+                    "核检完成：{ok_count} 项正常，{backup_count} 项待清理旧备份，{issue_count} 项异常。"
+                );
+            }
+            Payload::UpdateChecked(result) => match result {
+                Ok(Some((tag, url))) => {
+                    self.update_status = format!(
+                        "发现新版本 {tag}（当前 v{}），可点击右侧按钮前往下载。",
+                        env!("CARGO_PKG_VERSION")
+                    );
+                    self.update_url = Some(url);
+                    self.status = format!("检测到新版本 {tag}。");
+                }
+                Ok(None) => {
+                    self.update_status =
+                        format!("当前已是最新版本（v{}）。", env!("CARGO_PKG_VERSION"));
+                    self.update_url = None;
+                    self.status = self.update_status.clone();
+                }
+                Err(error) => {
+                    self.update_status = error.clone();
+                    self.update_url = None;
+                    self.status = error;
+                }
+            },
             Payload::PreviewProgress(message, frac) => {
                 self.summary = message.clone();
                 self.status = message.clone();
@@ -1348,6 +1590,7 @@ impl Desk {
                 self.real_work = false;
                 self.pending_real = None;
                 self.locking_processes.clear();
+                self.refresh_overview();
                 self.kill_processes_label.clear();
                 self.restore_record = None;
                 self.selected.clear();
@@ -1401,6 +1644,7 @@ impl Desk {
                 self.page = Page::Details;
                 self.real_work = false;
                 self.pending_cleanup = None;
+                self.refresh_overview();
                 self.cleanup_ack = false;
                 self.restore_record = None;
                 match result {
@@ -1914,6 +2158,40 @@ impl DeskVm for Desk {
             "已选好文件夹和位置，点击“下一步”查看清单；现在还不会搬移。"
         }
     }
+    fn scan_filter(&self) -> &str {
+        &self.scan_filter
+    }
+    fn set_scan_filter(&mut self, value: String, _: &VmContext) -> VmResult {
+        if self.scan_filter != value {
+            self.scan_filter = value;
+            if self.page == Page::Scan && !self.busy {
+                self.rebuild_scan_rows()?;
+            }
+        }
+        self.notify()
+    }
+    fn scan_sort_label(&self) -> &str {
+        if self.scan_sort_by_name {
+            "排序：按名称"
+        } else {
+            "排序：按大小"
+        }
+    }
+    fn show_overview(&self) -> bool {
+        self.page == Page::Scan && !self.cdrive_summary.is_empty()
+    }
+    fn cdrive_summary(&self) -> &str {
+        &self.cdrive_summary
+    }
+    fn cdrive_used_ratio(&self) -> f64 {
+        self.cdrive_used_ratio
+    }
+    fn migration_overview(&self) -> &str {
+        &self.migration_overview
+    }
+    fn has_retained_backups(&self) -> bool {
+        self.has_retained_backups && !self.busy
+    }
     fn developer_tools(&self) -> bool {
         self.developer_tools
     }
@@ -2000,6 +2278,39 @@ impl DeskVm for Desk {
         } else {
             "确认软件运行正常后，可以清理旧备份释放空间。搬回 C 盘时会使用其他磁盘上的最新数据。"
         }
+    }
+    fn has_record_health(&self) -> bool {
+        self.current_record_health().is_some()
+    }
+    fn record_health_summary(&self) -> &str {
+        match self.current_record_health() {
+            Some(manifest::RecordHealth::Healthy) => {
+                "核检结果：正常（C 盘联接指向正确，目标目录完好，旧备份已清理）"
+            }
+            Some(manifest::RecordHealth::BackupRetained) => {
+                "核检结果：正常 · 待清理旧备份（联接与目标目录完好，旧备份仍保留在 C 盘）"
+            }
+            Some(manifest::RecordHealth::RestoredBackupRetained) => {
+                "核检结果：已搬回 C 盘 · 旧备份仍保留，确认正常后可清理"
+            }
+            Some(manifest::RecordHealth::TargetMissing) => {
+                "核检异常：C 盘联接存在，但目标目录缺失或目标磁盘未挂载"
+            }
+            Some(manifest::RecordHealth::LinkTargetChanged(_)) => {
+                "核检异常：C 盘联接实际指向与账本记录不一致"
+            }
+            Some(manifest::RecordHealth::LinkReplaced) => {
+                "核检异常：C 盘原位置现为普通目录（联接可能已被软件更新覆盖）"
+            }
+            Some(manifest::RecordHealth::SourceMissing) => {
+                "核检异常：C 盘原位置已不存在"
+            }
+            Some(manifest::RecordHealth::InvalidRecord) => "核检异常：账本路径字段无效",
+            None => "",
+        }
+    }
+    fn can_check_records(&self) -> bool {
+        self.page == Page::Records && !self.busy && !self.records.is_empty()
     }
     fn can_check_backup(&self) -> bool {
         self.record_actions()
@@ -2183,6 +2494,12 @@ impl DeskVm for Desk {
     }
     fn about_page(&self) -> bool {
         self.page == Page::About
+    }
+    fn update_status(&self) -> &str {
+        &self.update_status
+    }
+    fn has_update(&self) -> bool {
+        self.update_url.is_some() && !self.busy
     }
     fn settings_baseline(&self) -> &str {
         &self.settings_baseline
@@ -2935,6 +3252,62 @@ impl DeskVm for Desk {
                     .spawn();
                 self.status = "已在浏览器中打开 GitHub 开源仓库。".into();
             }
+            DeskCommand::ToggleScanSort => {
+                if self.scan_has_results() {
+                    self.scan_sort_by_name = !self.scan_sort_by_name;
+                    self.rebuild_scan_rows()?;
+                    self.status = if self.scan_sort_by_name {
+                        "已切换为按名称排序。".into()
+                    } else {
+                        "已切换为按体积降序排列。".into()
+                    };
+                }
+            }
+            DeskCommand::CheckRecordsHealth => {
+                if !self.can_check_records() {
+                    return Ok(());
+                }
+                let records = self.records.clone();
+                let retained = self.retained_only.clone();
+                self.status = "正在只读核检所有搬移记录的联接与目标状态…".into();
+                return self.start(move |_, _, _| {
+                    let results = records
+                        .iter()
+                        .enumerate()
+                        .map(|(i, r)| {
+                            let is_retained = retained.contains(r.text("RustOperationId"));
+                            (i, manifest::inspect_record_health(r, is_retained))
+                        })
+                        .collect();
+                    Payload::RecordsHealth(results)
+                });
+            }
+            DeskCommand::OpenRecordSource => {
+                let target = self.record_source().to_owned();
+                match open_in_explorer(&target) {
+                    Ok(()) => self.status = format!("已打开原位置：{target}"),
+                    Err(e) => self.status = e,
+                }
+            }
+            DeskCommand::OpenRecordDestination => {
+                let target = self.record_destination().to_owned();
+                match open_in_explorer(&target) {
+                    Ok(()) => self.status = format!("已打开搬移位置：{target}"),
+                    Err(e) => self.status = e,
+                }
+            }
+            DeskCommand::CheckUpdate => {
+                self.update_status = "正在连接 GitHub 查询最新版本…".into();
+                self.update_url = None;
+                self.status = self.update_status.clone();
+                return self.start(move |_, _, _| Payload::UpdateChecked(check_github_update()));
+            }
+            DeskCommand::OpenReleasePage => {
+                if let Some(url) = &self.update_url {
+                    let _ = std::process::Command::new("explorer.exe").arg(url).spawn();
+                    self.status = "已在浏览器中打开发布页面。".into();
+                }
+            }
             DeskCommand::UseCurrentTarget => {
                 if let Some(base) = &self.target_base {
                     self.settings_directory = base.clone();
@@ -3171,13 +3544,103 @@ fn missing_label(value: &str) -> &str {
         value
     }
 }
+fn open_in_explorer(target: &str) -> cdrive_core::Result<()> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("路径为空，无法打开。".into());
+    }
+    let normalized = path::normalize(trimmed)?;
+    let ext = path::extended(Path::new(&normalized));
+    if std::fs::symlink_metadata(&ext).is_err() {
+        return Err(format!("路径不存在，无法打开：{normalized}"));
+    }
+    std::process::Command::new("explorer.exe")
+        .arg(&normalized)
+        .spawn()
+        .map_err(|e| format!("无法打开资源管理器：{e}"))?;
+    Ok(())
+}
+fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let clean = raw.trim().trim_start_matches(['v', 'V']);
+    let core = clean.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+fn check_github_update() -> Result<Option<(String, String)>, String> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let output = std::process::Command::new("curl.exe")
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "8",
+            "--max-time",
+            "15",
+            "-H",
+            "User-Agent: win-cdrive-migrator",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "https://api.github.com/repos/GM-HaoPeng/win-cdrive-migrator/releases/latest",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("无法调用 curl 检查更新：{e}"))?;
+    if !output.status.success() {
+        return Err("检查更新失败（无法连接 GitHub），请稍后重试或手动打开仓库。".into());
+    }
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|_| "检查更新失败：返回数据无法解析。".to_owned())?;
+    let tag = json
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "检查更新失败：缺少版本标签。".to_owned())?;
+    let url = json
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("https://github.com/GM-HaoPeng/win-cdrive-migrator/releases");
+    let current = parse_semver(env!("CARGO_PKG_VERSION")).unwrap_or((0, 0, 0));
+    let latest = parse_semver(tag).ok_or_else(|| format!("无法识别远端版本号：{tag}"))?;
+    if latest > current {
+        Ok(Some((tag.to_owned(), url.to_owned())))
+    } else {
+        Ok(None)
+    }
+}
 fn friendly_name(value: &str) -> &str {
     match value {
-        ".rustup" => "Rust 开发工具（.rustup）",
+        ".rustup" => "Rust 工具链（.rustup）",
+        ".cargo" => "Cargo 包缓存（.cargo）",
         ".nuget" => ".NET 工具包（.nuget）",
+        ".gradle" => "Gradle 缓存（.gradle）",
+        ".m2" => "Maven 仓库（.m2）",
         "npm-cache" => "npm 缓存",
+        "pnpm-store" => "pnpm 包存储",
         "JetBrains" => "JetBrains 开发工具",
+        "WeChat Files" | "xwechat_files" => "微信聊天文件",
+        "Tencent Files" => "QQ 聊天文件",
+        "Apifox" => "Apifox 接口工具",
+        "Postman" => "Postman 接口工具",
+        "Code" => "VS Code 数据",
+        "pip" => "Python pip 缓存",
+        "uv" => "Python uv 缓存",
+        "huggingface" => "HuggingFace 模型缓存",
+        "Steam" => "Steam 客户端数据",
         _ => value,
+    }
+}
+fn directory_hint(value: &str) -> Option<&'static str> {
+    match value {
+        "WeChat Files" | "xwechat_files" | "Tencent Files" => {
+            Some("提示：搬移前请完全退出微信/QQ")
+        }
+        ".rustup" | ".cargo" | ".nuget" | ".gradle" | ".m2" | "npm-cache" | "pnpm-store"
+        | "pip" | "uv" | "huggingface" => Some("开发缓存/工具链：可搬移，也可改环境变量"),
+        "JetBrains" | "Code" | "Apifox" | "Postman" | "Steam" => {
+            Some("提示：搬移前请关闭对应软件")
+        }
+        _ => None,
     }
 }
 fn restore_brief(record: &manifest::MigrationRecord) -> String {

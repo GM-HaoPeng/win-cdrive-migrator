@@ -2,6 +2,14 @@ model Desk {
     r scan_has_results: bool
     r scan_start: bool
     r scan_guidance: utf8
+    rw scan_filter: utf8
+    r scan_sort_label: utf8
+    command toggle_scan_sort() when scan_has_results
+    r show_overview: bool
+    r cdrive_summary: utf8
+    r cdrive_used_ratio: f64
+    r migration_overview: utf8
+    r has_retained_backups: bool
     rw developer_tools: bool
     r advanced_settings: bool
     r settings_content_height: f64
@@ -17,6 +25,12 @@ model Desk {
     r record_time: utf8
     r record_backup: utf8
     r record_guidance: utf8
+    r has_record_health: bool
+    r record_health_summary: utf8
+    r can_check_records: bool
+    command check_records_health() when can_check_records
+    command open_record_source() when record_details
+    command open_record_destination() when record_details
     r can_check_backup: bool
     r record_more: bool
     r record_more_label: utf8
@@ -33,8 +47,12 @@ model Desk {
     r settings_page: bool
     r about_nav_class: utf8
     r about_page: bool
+    r update_status: utf8
+    r has_update: bool
     command show_about() when idle
     command open_repo() when idle
+    command check_update() when idle
+    command open_release_page() when has_update
     r junk_nav_class: utf8
     r junk_page: bool
     r junk_review: bool
@@ -141,9 +159,11 @@ model DeskRow key id {
     rw selected: bool
     r checkable: bool
     r actionable: bool
+    r openable: bool
     r badge: utf8
     r has_badge: bool
     r action_label: utf8
     r choice_class: utf8
     command select()
+    command open_folder()
 }

@@ -125,6 +125,16 @@ UWP 应用依赖 `ALL APPLICATION PACKAGES` 等 AppContainer 特殊权限与系�
 
 本工具按“现状（AS IS）”提供，尽管已内置原子改名隔离、完整元数据核验、自动安全回滚与默认保留备份机制，操作前仍请保存并关闭相关软件，对极其重要的数据建议额外做好独立备份。使用本工具产生的任何风险由使用者自行承担。
 
+---
+
+## 支持与赞赏
+
+如果这个工具帮你安全释放了 C 盘空间，欢迎点个 Star，或者请作者喝杯咖啡：
+
+<p align="center">
+  <img src="docs/assets/sponsor-wechat.jpg" alt="微信赞赏码" width="240" />
+</p>
+
 ## License
 
 [MIT](./LICENSE)
